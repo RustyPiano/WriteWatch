@@ -12,7 +12,6 @@ typedef struct { int pid; uint64_t start, bytes; } ProcessCounter;
 - (NSDictionary<NSNumber *, NSNumber *> *)update:(const ProcessCounter *)list count:(NSUInteger)count tick:(uint64_t)tick;
 // 两次 update 之间单独读了一个进程，或进程退出时补上最后一段，返回增量。
 - (uint64_t)peek:(ProcessCounter)now;
-- (BOOL)knows:(int)pid;
 @end
 
 #pragma mark 文件
@@ -32,6 +31,11 @@ BOOL placeIsSafeToRead(NSString *place);
 // 同一个 App 的文件通常共用的上级目录，用来推断文件归属。
 NSString *folderForPath(NSString *path, NSString *home);
 
+// 一个文件是谁写的。改名后仍是同一个对象。
+@interface FileOwner : NSObject
+@property NSString *writer;
+@end
+
 @interface FileEffect : NSObject
 @property NSString *place, *source, *mark;
 @property unichar how;        // o 打开的文件，f 这个文件之前就是它写的，d 同目录，n 目录名对应，s 当时唯一的大写入者，? 未知
@@ -40,8 +44,8 @@ NSString *folderForPath(NSString *path, NSString *home);
 @property int64_t unsure;     // 算进了 growth，但可能只是替换了没见过的旧文件
 @property int64_t size;
 @property int64_t written;    // 看得见的写入量。原地改写看不出写了多少，记 0
-@property NSString *writer;   // 之前写这个文件的来源
-@property BOOL settled;       // 只是改名或删除，没有新写入，直接沿用 writer
+@property FileOwner *file;
+@property BOOL settled;       // 只是改名或删除，没有新写入，直接沿用原来的来源
 @property BOOL again;         // 整个换掉，或改了内容但没有变大
 @end
 

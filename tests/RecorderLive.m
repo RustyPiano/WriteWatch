@@ -96,7 +96,7 @@ int main(int argc, const char *argv[]) {
         NSArray *rows = [store rowsSkippingBad:&bad];
         for (NSDictionary *row in rows) {
             NSData *json = [NSJSONSerialization dataWithJSONObject:row options:NSJSONWritingSortedKeys error:nil];
-            printf("%.*s\n",(int)MIN(json.length,1500),(const char *)json.bytes);
+            printf("%.*s\n",(int)MIN(json.length,6000),(const char *)json.bytes);
         }
         printf("%s\n",reportText(rows,bad).UTF8String);
         struct rusage usage;

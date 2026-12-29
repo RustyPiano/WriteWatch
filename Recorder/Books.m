@@ -44,7 +44,6 @@
     _last[key] = [NSData dataWithBytes:&now length:sizeof now];
     return now.bytes-old.bytes;
 }
-- (BOOL)knows:(int)pid { return _last[@(pid)]!=nil; }
 @end
 
 #pragma mark 分钟

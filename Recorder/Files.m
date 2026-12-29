@@ -60,8 +60,10 @@ NSString *folderForPath(NSString *path, NSString *home) {
 @interface FileState : NSObject {
 @public
     FileFact fact;
-    NSString *writer;
+    FileOwner *file;
 }
+@end
+@implementation FileOwner
 @end
 @implementation FileState
 @end
@@ -105,17 +107,17 @@ static NSNumber *identity(FileFact fact) { return @(fact.inode^(uint64_t)fact.de
     if ([_byInode[key] isEqual:path]) [_byInode removeObjectForKey:key];
     [_known removeObjectForKey:path];
 }
-- (void)remember:(NSString *)path fact:(FileFact)fact writer:(NSString *)writer {
+- (void)remember:(NSString *)path fact:(FileFact)fact file:(FileOwner *)file {
     [self forget:path];
     FileState *state = [FileState new];
     state->fact = fact;
-    state->writer = writer;
+    state->file = file;
     _known[path] = state;
     _byInode[identity(fact)] = path;
 }
 - (void)writer:(NSString *)source of:(NSString *)path {
     FileState *state = _known[path];
-    if (state) state->writer = source;
+    if (state) state->file.writer = source;
 }
 - (FileEffect *)effect:(NSString *)path {
     FileEffect *effect = [FileEffect new];
@@ -139,19 +141,21 @@ static NSNumber *identity(FileFact fact) { return @(fact.inode^(uint64_t)fact.de
 - (FileEffect *)apply:(FileFact)now to:(NSString *)path renamed:(BOOL)renamed {
     FileEffect *effect = [self effect:path];
     effect.size = now.size;
+    effect.file = [FileOwner new];
     FileState *state = _known[path];
     if (state) {
-        effect.writer = state->writer;
         FileFact old = state->fact;
         if (same(old,now)) {
+            effect.file = state->file;
             if (old.modified==now.modified && old.size==now.size) return nil;
             effect.growth = now.size-old.size;
             effect.written = MAX(0,effect.growth);
             effect.again = effect.growth<=0;
-            [self remember:path fact:now writer:effect.writer];
+            [self remember:path fact:now file:effect.file];
             return effect;
         }
-        // 保存时常见的做法：另写一个新文件，再换掉旧的。
+        // 保存时常见的做法：另写一个新文件，再换掉旧的。多半还是原来那个来源写的。
+        effect.file.writer = state->file.writer;
         effect.growth = now.size-old.size;
         effect.replaced = MIN(now.size,old.size);
         effect.written = now.size;
@@ -163,7 +167,7 @@ static NSNumber *identity(FileFact fact) { return @(fact.inode^(uint64_t)fact.de
         if (moved && ![self stillAt:from fact:now]) {
             // 临时文件改名而来。它的内容在写入时已经算过，这里只减去被换掉的旧文件。
             effect.growth -= moved->fact.size;
-            effect.writer = moved->writer;
+            effect.file = moved->file;
             effect.settled = now.size==moved->fact.size;
             // 从临时目录挪进来的，算作写到了这里
             effect.written = [placeForPath(from,_home) isEqual:effect.place] ? MAX(0,now.size-moved->fact.size) : now.size;
@@ -172,20 +176,20 @@ static NSNumber *identity(FileFact fact) { return @(fact.inode^(uint64_t)fact.de
         } else if (moved) {
             effect.growth = effect.replaced = effect.written = 0;      // 同一个文件的另一个名字
             effect.again = NO;
-            [self remember:path fact:now writer:effect.writer];
+            [self remember:path fact:now file:effect.file];
             return effect;
         }
         if (!state) effect.growth += now.size;
     } else if (!state) {
         BOOL fresh = now.born>=_since;
         if (!fresh) {
-            [self remember:path fact:now writer:effect.writer];
+            [self remember:path fact:now file:effect.file];
             return effect;                            // 早就有的文件，先取基线
         }
         effect.growth = effect.written = now.size;
         if (renamed) effect.unsure = now.size;
     }
-    [self remember:path fact:now writer:effect.writer];
+    [self remember:path fact:now file:effect.file];
     return effect;
 }
 - (NSArray<FileEffect *> *)changed:(NSDictionary<NSString *, NSNumber *> *)renamedByPath time:(double)time {
@@ -205,7 +209,7 @@ static NSNumber *identity(FileFact fact) { return @(fact.inode^(uint64_t)fact.de
         if (!state) continue;
         FileEffect *effect = [self effect:path];
         effect.growth = -state->fact.size;
-        effect.writer = state->writer;
+        effect.file = state->file;
         effect.settled = YES;
         [self forget:path];
         [effects addObject:effect];

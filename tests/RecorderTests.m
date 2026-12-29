@@ -25,7 +25,7 @@ static void testCounters(void) {
     ProcessCounter zombie[] = {{13,900,9900}};
     check(![book update:zombie count:1 tick:6000].count);                  // 退出补过的部分不再算
     check([book peek:(ProcessCounter){14,5999,99999}]==0 && [book peek:(ProcessCounter){77,1,5}]==0);
-    check(![book knows:77] && [book peek:(ProcessCounter){78,6500,5}]==5 && [book knows:78]);   // 两次之间启动的
+    check([book peek:(ProcessCounter){78,6500,5}]==5);   // 两次之间启动的
     ProcessCounter later[] = {{13,900,9900},{78,6500,25}};
     check([[book update:later count:2 tick:7000][@78] longLongValue]==20);
 }
@@ -72,13 +72,13 @@ static void testFiles(void) {
     check(both.count==1);
     e = both.firstObject;
     check(e.growth==-80 && e.replaced==80 && !e.unsure && e.again && !e.written);
-    check(e.settled && [e.writer isEqual:@"甲"]);                          // 改名不是新写入，沿用原来的来源        // 合计净增 0
+    check(e.settled && [e.file.writer isEqual:@"甲"]);                          // 改名不是新写入，沿用原来的来源        // 合计净增 0
     // 一次通知里就换完了，看不到临时文件
     disk[file] = @[@3,@90,@1004,@1004];
     both = [l changed:@{temp:@YES,file:@YES} time:0];
     check(both.count==1);
     e = both.firstObject;
-    check(e.growth==10 && e.replaced==80 && !e.unsure && e.written==90);
+    check(e.growth==10 && e.replaced==80 && !e.unsure && e.written==90 && !e.settled && [e.file.writer isEqual:@"甲"]);
     [disk removeObjectForKey:file];
     e = one(l,@{file:@NO});
     check(e.growth==-90 && e.settled);

@@ -11,7 +11,7 @@
 #include <sys/mount.h>
 #include <sys/stat.h>
 
-enum { interval = 5, beatsPerSecond = 4, scanFrom = 256000, probesPerTick = 3000, waitingPaths = 30000, filesPerProcess = 4000 };
+enum { interval = 5, beatsPerSecond = 4, scanFrom = 256000, probesPerTick = 3000, waitingPaths = 30000, filesPerProcess = 4000, patience = 35, waitingEffects = 6000, pidLimit = 100000 };
 
 static double seconds(clockid_t clock) { return clock_gettime_nsec_np(clock)/1e9; }
 
@@ -84,6 +84,7 @@ static void eventsArrived(ConstFSEventStreamRef stream, void *info, size_t count
     NSMutableDictionary<NSString *, NSNumber *> *_paths;             // 等待处理的改动：路径 → 是否改名
     NSUInteger _dropped, _beat;
     uint64_t _swept;
+    uint8_t _seen[pidLimit];                                         // 上次细看时已经在的进程编号
     NSMutableDictionary<NSNumber *, NSNumber *> *_hot;               // 刚启动或正在大量写入的进程 → 盯到第几拍
     NSMutableDictionary<NSNumber *, NSNumber *> *_scanned;           // 进程编号 → 上次查看打开文件的时间
     NSMutableDictionary<NSNumber *, NSNumber *> *_unscanned;         // 进程编号 → 上次查看之后又写了多少
@@ -94,6 +95,7 @@ static void eventsArrived(ConstFSEventStreamRef stream, void *info, size_t count
     NSMutableArray<NSMutableDictionary *> *_spent;                   // 其中已经对上文件的部分
     NSMutableDictionary<NSString *, NSNumber *> *_able;              // 各来源还没对上文件的写入
     double _unspent;
+    NSArray<NSArray *> *_pending;                                    // 还没认出是谁写的：效果、路径、发现时间
     NSMutableDictionary<NSString *, NSNumber *> *_arrived;           // 改动通知到达的时间
     NSArray<NSDictionary *> *_ready;                                 // 已满一分钟、还没落盘
 }
@@ -130,6 +132,7 @@ static void eventsArrived(ConstFSEventStreamRef stream, void *info, size_t count
         self->_appByWord = [NSMutableDictionary dictionary];
         self->_recent = [NSMutableArray array];
         self->_spent = [NSMutableArray array];
+        self->_pending = @[];
         self->_able = [NSMutableDictionary dictionary];
         self->_arrived = [NSMutableDictionary dictionary];
         self->_disks = nil;
@@ -164,6 +167,14 @@ static void eventsArrived(ConstFSEventStreamRef stream, void *info, size_t count
         [self tick];
         for (dispatch_source_t exit in self->_exits.allValues) dispatch_source_cancel(exit);
         [self->_exits removeAllObjects];
+        if (self->_pending.count) {
+            Tick *rest = [Tick new];
+            rest.wall = NSDate.date.timeIntervalSince1970;
+            rest.files = [self->_pending valueForKey:@"firstObject"];
+            NSArray *rows = [self->_minutes add:rest];
+            self->_ready = [self->_ready ?: @[] arrayByAddingObjectsFromArray:rows];
+            self->_pending = @[];
+        }
         [self saveNow];
         [NSProcessInfo.processInfo endActivity:self->_activity];
         self->_activity = nil;
@@ -350,25 +361,25 @@ static void eventsArrived(ConstFSEventStreamRef stream, void *info, size_t count
     for (NSDictionary<NSString *, NSNumber *> *some in _spent) for (NSString *name in some) _able[name] = @(MAX(0,_able[name].doubleValue-some[name].doubleValue));
     for (NSNumber *left in _able.allValues) _unspent += left.doubleValue;
 }
-- (void)giveOwner:(FileEffect *)effect path:(NSString *)path late:(BOOL)late {
-    NSString *folder = folderForPath(path,_home), *owner = nil;
+- (BOOL)giveOwner:(FileEffect *)effect path:(NSString *)path {
+    NSString *folder = folderForPath(path,_home), *owner = nil, *writer = effect.file.writer;
     // 目录名就是应用标识或名字时最可靠
     if ([folder hasPrefix:[_home stringByAppendingString:@"/Library/"]]) owner = _appByWord[folder.lastPathComponent.lowercaseString];
     effect.how = 'n';
-    if (!owner && effect.settled && effect.writer) { owner = effect.writer; effect.how = 'f'; }
-    // 排队太久的改动，当时谁在写已经查不到了
-    if (!owner && !late) {
-        double bytes = effect.written;
+    if (!owner && effect.settled) {
+        owner = writer;
+        effect.how = 'f';
+    } else if (!owner) {
         // 写量不够的来源不可能写出这个文件。先看之前写这个文件的和同目录的老主顾，再看是否只剩一个候选。
         NSString *regular = _folderOwner[folder];
-        double least = MAX(1,bytes*0.9);
-        if (_able[effect.writer ?: @""].doubleValue>=least) { owner = effect.writer; effect.how = 'f'; }
+        double bytes = effect.written, least = MAX(1,bytes*0.9);
+        if (_able[writer ?: @""].doubleValue>=least) { owner = writer; effect.how = 'f'; }
         else if (_able[regular ?: @""].doubleValue>=least) { owner = regular; effect.how = 'd'; }
         else if (bytes>0) {
             NSUInteger able = 0;
             for (NSString *name in _able) {
                 double wrote = _able[name].doubleValue;
-                if (wrote<bytes*0.9 || (bytes<MB && wrote<_unspent*0.8)) continue;
+                if (wrote<least || (bytes<MB && wrote<_unspent*0.8)) continue;
                 owner = name;
                 able++;
             }
@@ -376,8 +387,26 @@ static void eventsArrived(ConstFSEventStreamRef stream, void *info, size_t count
             effect.how = 's';
         }
     }
-    if (owner) { effect.source = owner; [self spend:effect.written of:owner]; [_files writer:owner of:path]; }
-    else effect.how = '?';
+    if (!owner) { effect.how = '?'; return NO; }
+    effect.source = effect.file.writer = owner;
+    [self spend:effect.written of:owner];
+    return YES;
+}
+// 文件长度马上就变，进程的写入计数要等系统真正写盘才涨，最多晚半分钟。认不出来的先等一等再对。
+- (void)match:(NSArray<FileEffect *> *)changed paths:(NSArray<NSString *> *)paths arrived:(NSDictionary<NSString *, NSNumber *> *)arrived
+          now:(double)raw into:(NSMutableArray<FileEffect *> *)effects {
+    NSMutableArray<NSArray *> *still = [NSMutableArray array];
+    for (NSArray *one in _pending) {
+        if ([self giveOwner:one[0] path:one[1]] || raw-[one[2] doubleValue]>patience) [effects addObject:one[0]];
+        else [still addObject:one];
+    }
+    for (NSUInteger i=0;i<changed.count;i++) {
+        double since = arrived[paths[i]].doubleValue;
+        // 排队太久的，当时谁在写已经查不到了
+        if ([self giveOwner:changed[i] path:paths[i]] || raw-since>patience || still.count>=waitingEffects) [effects addObject:changed[i]];
+        else [still addObject:@[changed[i],paths[i],@(since)]];
+    }
+    _pending = still;
 }
 
 #pragma mark 采样
@@ -397,6 +426,8 @@ static void eventsArrived(ConstFSEventStreamRef stream, void *info, size_t count
         ProcessCounter one = {pids[i],usage.ri_proc_start_abstime,usage.ri_diskio_byteswritten};
         [readings appendBytes:&one length:sizeof one];
     }
+    memset(_seen,0,sizeof _seen);
+    for (int i=0;i<count;i++) if (pids[i]>0 && pids[i]<pidLimit) _seen[pids[i]] = 1;     // 连读不到的也记下，不必反复去试
     const ProcessCounter *list = readings.bytes;
     NSUInteger readable = readings.length/sizeof *list;
     NSDictionary<NSNumber *, NSNumber *> *deltas = [_counters update:list count:readable tick:start];
@@ -437,13 +468,15 @@ static void eventsArrived(ConstFSEventStreamRef stream, void *info, size_t count
     int pids[4096];
     int count = MIN(proc_listallpids(pids,sizeof pids),4096);
     for (int i=0;i<count;i++) {
+        if (pids[i]<=0 || pids[i]>=pidLimit) continue;
+        BOOL fresh = !_seen[pids[i]];
+        if (!fresh && (!_hot.count || _hot[@(pids[i])].unsignedIntegerValue<_beat)) continue;
         NSNumber *key = @(pids[i]);
-        BOOL fresh = pids[i]>0 && ![_counters knows:pids[i]];
-        if (!fresh && _hot[key].unsignedIntegerValue<_beat) continue;
         struct rusage_info_v2 usage = {0};
         if (proc_pid_rusage(pids[i],RUSAGE_INFO_V2,(rusage_info_t *)&usage)) continue;
         ProcessCounter now = {pids[i],usage.ri_proc_start_abstime,usage.ri_diskio_byteswritten};
         if (fresh) {
+            _seen[pids[i]] = 1;
             if (now.start<_swept) continue;
             _hot[key] = @(_beat+2*beatsPerSecond);
             [self watchExit:now];
@@ -490,8 +523,7 @@ static void eventsArrived(ConstFSEventStreamRef stream, void *info, size_t count
     [_arrived removeObjectsForKeys:batch.allKeys];
     NSArray<FileEffect *> *changed = [_files changed:batch time:tick.wall];
     NSArray<NSString *> *paths = _files.lastPaths;
-    for (NSUInteger i=0;i<changed.count;i++) [self giveOwner:changed[i] path:paths[i] late:raw-arrived[paths[i]].doubleValue>interval+2];
-    [effects addObjectsFromArray:changed];
+    [self match:changed paths:paths arrived:arrived now:raw into:effects];
 
     DiskCounters disks = diskTotals();
     if (_disks && disks.count==_disks.count) {
