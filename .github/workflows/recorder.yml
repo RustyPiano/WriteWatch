@@ -43,5 +43,7 @@ jobs:
           cut -c1-1200 "$records"/*.jsonl
           test "$(grep -c '"t":' "$records"/*.jsonl)" -ge 2
           echo "Privacy requests:"
-          log show --last 3m --style compact --predicate 'subsystem == "com.apple.TCC"' | grep -i 'recorder' | cut -c1-300 | head -20 || true
+          log show --last 3m --style compact --predicate 'subsystem == "com.apple.TCC"' > /tmp/tcc.txt || true
+          grep -i 'AUTHREQ_CTX\|AUTHREQ_PROMPTING\|AUTHREQ_RESULT' /tmp/tcc.txt | grep -oE 'AUTHREQ_[A-Z]+|service=[A-Za-z]+|authValue=[0-9]|preflight=[a-z]+' | paste -sd' ' - | cut -c1-3000
+          if grep -i 'AUTHREQ_PROMPTING' /tmp/tcc.txt | grep -i recorder; then echo "asked the person for access"; exit 1; fi
           ls -t ~/Library/Logs/DiagnosticReports /Library/Logs/DiagnosticReports | grep -i recorder && exit 1 || true

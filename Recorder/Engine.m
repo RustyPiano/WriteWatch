@@ -163,7 +163,14 @@ static void eventsArrived(ConstFSEventStreamRef stream, void *info, size_t count
     // 读不到路径时原函数会带上进程编号，去掉它才能归到一起。
     NSRange tail = [source rangeOfString:@" \\([0-9]+\\)$" options:NSRegularExpressionSearch];
     if (tail.location!=NSNotFound) source = [source substringToIndex:tail.location];
-    if ([source hasPrefix:@"进程 "]) source = @"未知进程";
+    if ([source hasPrefix:@"进程 "]) {
+        // 已经退出、还没被回收的进程只剩一个短名字
+        struct proc_bsdshortinfo info;
+        BOOL named = proc_pidinfo(pid,PROC_PIDT_SHORTBSDINFO,1,&info,sizeof info)==sizeof info;
+        info.pbsi_comm[MAXCOMLEN-1] = 0;
+        source = (named ? [NSString stringWithUTF8String:info.pbsi_comm] : nil) ?: @"";
+        if (!source.length) source = @"已退出的进程";
+    }
     NSString *name = displayName(source);
     if ([source hasSuffix:@".app"]) {
         _appByWord[source.lastPathComponent.stringByDeletingPathExtension.lowercaseString] = name;
@@ -285,17 +292,27 @@ static void eventsArrived(ConstFSEventStreamRef stream, void *info, size_t count
     // 目录名就是应用标识或名字时最可靠
     if ([folder hasPrefix:[_home stringByAppendingString:@"/Library/"]]) owner = _appByWord[folder.lastPathComponent.lowercaseString];
     effect.how = 'n';
-    if (!owner) { owner = _folderOwner[folder]; effect.how = 'd'; }
-    double bytes = MAX(0,effect.growth)+effect.replaced;
-    if (!owner && bytes>0) {
+    if (!owner) {
         NSMutableDictionary<NSString *, NSNumber *> *sums = [NSMutableDictionary dictionary];
-        double total = 0;
+        double total = 0, bytes = MAX(0,effect.growth)+effect.replaced;
         for (NSDictionary<NSString *, NSNumber *> *writes in _recent) for (NSString *name in writes) {
             sums[name] = @(sums[name].doubleValue+writes[name].doubleValue);
             total += writes[name].doubleValue;
         }
-        for (NSString *name in sums) if (total>=MB && sums[name].doubleValue>=total*0.8 && bytes<=sums[name].doubleValue*1.2) owner = name;
-        effect.how = 's';
+        // 写量不够的来源不可能写出这个文件。先看同目录的老主顾，再看是否只剩一个候选。
+        NSString *regular = _folderOwner[folder];
+        if (sums[regular ?: @""].doubleValue>=MAX(1,bytes*0.9)) { owner = regular; effect.how = 'd'; }
+        else if (bytes>0) {
+            NSUInteger able = 0;
+            for (NSString *name in sums) {
+                double wrote = sums[name].doubleValue;
+                if (wrote<bytes*0.9 || (bytes<MB && wrote<total*0.8)) continue;
+                owner = name;
+                able++;
+            }
+            if (able!=1) owner = nil;
+            effect.how = 's';
+        }
     }
     if (owner) effect.source = owner;
     else effect.how = '?';

@@ -82,8 +82,11 @@ int main(int argc, const char *argv[]) {
         sleep(12);
         printf("空闲时 CPU：%.2f%%\n",(cpu()-busy)/12*100);
         play(tools,@"writer-long",@[@"write",[work stringByAppendingPathComponent:@"long"],@"200",@"6"]);
+        sleep(16);
         play(tools,@"writer-short",@[@"write",[work stringByAppendingPathComponent:@"short"],@"100",@"1.3"]);
+        sleep(16);
         for (int i=0;i<3;i++) play(tools,@"writer-instant",@[@"write",[work stringByAppendingFormat:@"/instant%d",i],@"60",@"0"]);
+        sleep(16);
         play(tools,@"writer-replace",@[@"replace",old,@"6"]);
         sleep(8);
         [engine stop];
