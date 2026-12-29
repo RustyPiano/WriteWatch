@@ -91,8 +91,8 @@ static void eventsArrived(ConstFSEventStreamRef stream, void *info, size_t count
     NSMutableArray<FileEffect *> *_effects;
     NSMutableDictionary<NSString *, NSString *> *_folderOwner;
     NSMutableDictionary<NSString *, NSString *> *_appByWord;         // 应用标识或名字 → 来源
-    NSMutableArray<NSDictionary *> *_recent;                         // 最近几次采样的写入
-    NSMutableArray<NSMutableDictionary *> *_spent;                   // 其中已经对上文件的部分
+    NSMutableArray<NSMutableDictionary *> *_recent;                  // 最近几次采样里还没对上文件的写入
+    NSMutableDictionary<NSString *, NSArray<NSNumber *> *> *_debts;  // 文件已经看到、计数还没涨上来的部分，和记下的时间
     NSMutableDictionary<NSString *, NSNumber *> *_able;              // 各来源还没对上文件的写入
     double _unspent;
     NSArray<NSArray *> *_pending;                                    // 还没认出是谁写的：效果、路径、发现时间
@@ -131,7 +131,7 @@ static void eventsArrived(ConstFSEventStreamRef stream, void *info, size_t count
         self->_folderOwner = [NSMutableDictionary dictionary];
         self->_appByWord = [NSMutableDictionary dictionary];
         self->_recent = [NSMutableArray array];
-        self->_spent = [NSMutableArray array];
+        self->_debts = [NSMutableDictionary dictionary];
         self->_pending = @[];
         self->_able = [NSMutableDictionary dictionary];
         self->_arrived = [NSMutableDictionary dictionary];
@@ -234,6 +234,9 @@ static void eventsArrived(ConstFSEventStreamRef stream, void *info, size_t count
 }
 - (NSArray *)identity:(ProcessCounter)process {
     NSArray *known = _names[@(process.pid)];
+    // 已经退出，或程序文件被更新换掉了，这时读不到路径，沿用之前认出的名字
+    char path[PROC_PIDPATHINFO_MAXSIZE];
+    if (known && [known[0] unsignedLongLongValue]==process.start && proc_pidpath(process.pid,path,sizeof path)<=0) return known;
     NSString *name = [self sourceName:process.pid];
     // 同一个进程可能中途换成别的程序，名字变了就重新认。
     if (known && [known[0] unsignedLongLongValue]==process.start && [known[1] isEqual:name]) return known;
@@ -344,24 +347,35 @@ static void eventsArrived(ConstFSEventStreamRef stream, void *info, size_t count
     if (_folderOwner.count>5000) [_folderOwner removeAllObjects];
     _folderOwner[folder] = source;
 }
-// 这些写入已经知道去了哪个文件，不再拿去对别的文件。
+// 这些写入已经知道去了哪个文件，不再拿去对别的文件。先用掉较早的；不够的部分记账，从它接下来的写入里扣。
 - (void)spend:(double)bytes of:(NSString *)source {
-    double left = _able[source].doubleValue, used = MIN(bytes,left);
-    if (used<=0) return;
-    _able[source] = @(left-used);
-    _unspent -= used;
-    NSMutableDictionary *spent = _spent.lastObject;
-    spent[source] = @([spent[source] doubleValue]+used);
+    if (bytes<=0) return;
+    for (NSMutableDictionary<NSString *, NSNumber *> *writes in _recent) {
+        double left = writes[source].doubleValue, used = MIN(bytes,left);
+        if (used<=0) continue;
+        writes[source] = @(left-used);
+        _able[source] = @(_able[source].doubleValue-used);
+        _unspent -= used;
+        bytes -= used;
+    }
+    if (bytes>0) _debts[source] = @[@([_debts[source].firstObject doubleValue]+bytes),@(_raw)];
 }
 - (void)startMatching:(NSDictionary<NSString *, NSNumber *> *)writes {
-    [_recent addObject:[writes copy]];
-    [_spent addObject:[NSMutableDictionary dictionary]];
-    if (_recent.count>3) { [_recent removeObjectAtIndex:0]; [_spent removeObjectAtIndex:0]; }
+    NSMutableDictionary<NSString *, NSNumber *> *fresh = [writes mutableCopy];
+    for (NSString *name in _debts.allKeys) {
+        double debt = [_debts[name][0] doubleValue], paid = MIN(debt,fresh[name].doubleValue);
+        if (paid>0) fresh[name] = @(fresh[name].doubleValue-paid);
+        if (debt-paid<=0 || _raw-[_debts[name][1] doubleValue]>patience) [_debts removeObjectForKey:name];
+        else if (paid>0) _debts[name] = @[@(debt-paid),_debts[name][1]];
+    }
+    [_recent addObject:fresh];
+    if (_recent.count>3) [_recent removeObjectAtIndex:0];
     [_able removeAllObjects];
     _unspent = 0;
-    for (NSDictionary<NSString *, NSNumber *> *some in _recent) for (NSString *name in some) _able[name] = @(_able[name].doubleValue+some[name].doubleValue);
-    for (NSDictionary<NSString *, NSNumber *> *some in _spent) for (NSString *name in some) _able[name] = @(MAX(0,_able[name].doubleValue-some[name].doubleValue));
-    for (NSNumber *left in _able.allValues) _unspent += left.doubleValue;
+    for (NSDictionary<NSString *, NSNumber *> *some in _recent) for (NSString *name in some) {
+        _able[name] = @(_able[name].doubleValue+some[name].doubleValue);
+        _unspent += some[name].doubleValue;
+    }
 }
 - (BOOL)giveOwner:(FileEffect *)effect path:(NSString *)path {
     NSString *folder = folderForPath(path,_home), *owner = nil, *writer = effect.file.writer;
@@ -391,7 +405,7 @@ static void eventsArrived(ConstFSEventStreamRef stream, void *info, size_t count
     }
     if (!owner) { effect.how = '?'; return NO; }
     effect.source = effect.file.writer = owner;
-    [self spend:effect.written of:owner];
+    if (!effect.settled) [self spend:effect.written of:owner];
     return YES;
 }
 // 文件长度马上就变，进程的写入计数要等系统真正写盘才涨，最多晚半分钟。认不出来的先等一等再对。
@@ -438,7 +452,11 @@ static void eventsArrived(ConstFSEventStreamRef stream, void *info, size_t count
         NSNumber *key = @(list[i].pid), *delta = deltas[key];
         [alive addObject:key];
         // 刚启动的进程先盯住，退出时还能补上最后一次读数
-        if (_swept && list[i].start>=_swept && !_exits[key]) { [self identity:list[i]]; [self watchExit:list[i]]; }
+        if (_swept && list[i].start>=_swept && !_exits[key]) {
+            [self identity:list[i]];
+            [self watchExit:list[i]];
+            _hot[key] = @(_beat+2*beatsPerSecond);
+        }
         if (delta) [self wrote:delta.unsignedLongLongValue process:list[i]];
         // 攒够一定写入量才去看它打开了哪些文件，最多每 5 秒一次
         if (_unscanned[key].unsignedLongLongValue<scanFrom || (_scanned[key] && raw-_scanned[key].doubleValue<interval-0.5)) continue;
@@ -519,7 +537,7 @@ static void eventsArrived(ConstFSEventStreamRef stream, void *info, size_t count
     _effects = [NSMutableArray array];
 
     [self startMatching:writes];
-    for (FileEffect *effect in effects) [self spend:effect.written of:effect.source];
+    for (FileEffect *effect in effects) if (!effect.settled) [self spend:effect.written of:effect.source];
 
     NSDictionary *batch = _paths;
     if (_paths.count>probesPerTick) {
@@ -529,9 +547,12 @@ static void eventsArrived(ConstFSEventStreamRef stream, void *info, size_t count
     } else _paths = [NSMutableDictionary dictionary];
     NSDictionary<NSString *, NSNumber *> *arrived = [_arrived copy];
     [_arrived removeObjectsForKeys:batch.allKeys];
-    NSArray<FileEffect *> *changed = [_files changed:batch time:tick.wall];
-    NSArray<NSString *> *paths = _files.lastPaths;
-    [self match:changed paths:paths arrived:arrived now:raw into:effects];
+    // 看文件时出了意外，也不能丢掉这几秒的写入量
+    @try {
+        NSArray<FileEffect *> *changed = [_files changed:batch time:tick.wall];
+        NSArray<NSString *> *paths = _files.lastPaths;
+        [self match:changed paths:paths arrived:arrived now:raw into:effects];
+    } @catch (NSException *problem) { _faults++; }
 
     DiskCounters disks = diskTotals();
     if (_disks && disks.count==_disks.count) {

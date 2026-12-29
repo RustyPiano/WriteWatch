@@ -101,6 +101,7 @@ static void place(NSMutableDictionary *into, FileEffect *effect) {
         bump(app,@"w",tick.writes[source].doubleValue);
         if (tick.via[source]) app[@"via"] = tick.via[source];
     }
+    NSMutableSet *counted = [NSMutableSet set];
     for (FileEffect *effect in tick.files) {
         if (!effect.source) { place(_loose,effect); continue; }
         NSMutableDictionary *app = [self app:effect.source];
@@ -111,6 +112,10 @@ static void place(NSMutableDictionary *into, FileEffect *effect) {
         bump(how,[NSString stringWithFormat:@"%C",effect.how],1);
         place(app[@"to"] ?: (app[@"to"] = [NSMutableDictionary dictionary]),effect);
         if (!effect.again || !effect.mark) continue;
+        // 同一次采样里，打开的文件和改动通知可能都报了它
+        NSArray *key = @[effect.source,effect.mark];
+        if ([counted containsObject:key]) continue;
+        [counted addObject:key];
         NSMutableDictionary *loops = _loops[effect.source] ?: (_loops[effect.source] = [NSMutableDictionary dictionary]);
         NSArray *loop = loops[effect.mark];
         loops[effect.mark] = @[@([loop.firstObject intValue]+1),@(effect.size)];

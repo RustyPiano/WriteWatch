@@ -289,6 +289,10 @@ static void testReport(void) {
     [rows removeAllObjects];
     for (int m=1430;m<1440*4;m++) [rows addObject:minuteRow(start+m*60,a,m%1440==720 ? 3*GB : 0,nil,nil)];
     check(askCount(rows,60,2*GB,4)==3);
+    // 深夜跨过零点的一次大量写入，不能拿自己当先例
+    [rows removeAllObjects];
+    for (int m=0;m<1440*5;m++) [rows addObject:minuteRow(start+m*60,b,m>=1440*4-40 && m<1440*4+40 ? 100*MB : 0,nil,nil)];
+    check(askCount(rows,60,5*GB,4)==1);
     // 一直不停地写，只算一次
     [rows removeAllObjects];
     for (int m=0;m<1440;m++) [rows addObject:minuteRow(start+m*60,a,57*MB,nil,nil)];

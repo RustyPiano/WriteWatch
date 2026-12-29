@@ -141,15 +141,18 @@ typedef struct { NSUInteger minute; double bytes, front, own, placed, grew, unsu
 static void replay(Timeline *line, Track *one, int window, double limit, int mask, void (^ask)(Moment)) {
     if (one.total<limit) return;
     double sum = 0, fresh = 0, frontHour = 0, own = 0, placed = 0, grew = 0, unsure = 0;
-    double best = 0, today = 0, recorded = 0;      // 之前各天的最高值；今天的最高值和记录时长
-    NSUInteger days = 0;
+    double best = 0, last = 0, today = 0, recorded = 0;      // 之前各天的最高值；昨天、今天的最高值；今天的记录时长
+    NSUInteger days = 0, turned = 0;
     NSInteger quietUntil = -1, settled = -1;       // 到哪一分钟为止的写入已经放过
     for (NSUInteger i=0;i<line.minutes;i++) {
         if (i && line->day[i]!=line->day[i-1]) {
-            best = MAX(best,today);
+            last = today;
+            turned = i;
             days += recorded>=6*3600;              // 记满 6 小时才算一天
             today = recorded = 0;
         }
+        // 跨过零点的这一次写入不能拿自己当先例，等窗口里都是今天的了再算上昨天
+        if (turned && i==turned+window) best = MAX(best,last);
         recorded += line->recorded[i];
         frontHour += one->front[i];
         if (i>=60) frontHour -= one->front[i-60];

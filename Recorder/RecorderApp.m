@@ -86,7 +86,7 @@ static NSString *const pausedKey = @"Paused", *const saltKey = @"Salt";
     [self line:_engine ? @"暂停记录" : @"继续记录" action:@selector(togglePause:)];
     [self line:@"登录时自动打开" action:@selector(toggleLogin:)].state =
         SMAppService.mainAppService.status==SMAppServiceStatusEnabled ? NSControlStateValueOn : NSControlStateValueOff;
-    [self line:@"删除所有记录…" action:@selector(deleteAll:)];
+    [self line:@"删除所有记录…" action:_reporting ? nil : @selector(deleteAll:)];
     [menu addItem:NSMenuItem.separatorItem];
     [self line:@"退出写入记录" action:@selector(quit:)].keyEquivalent = @"q";
 }
@@ -142,6 +142,7 @@ static NSString *const pausedKey = @"Paused", *const saltKey = @"Salt";
     } else if (!ok) [self say:@"没能改动登录项" detail:error.localizedDescription ?: @""];
 }
 - (void)deleteAll:(id)sender {
+    if (_reporting) return;
     NSAlert *alert = [NSAlert new];
     alert.messageText = @"把所有记录移到废纸篓？";
     alert.informativeText = _engine ? @"移过去之后会从头开始记录。" : @"记录现在是暂停的，移走后不会再写新的。";
