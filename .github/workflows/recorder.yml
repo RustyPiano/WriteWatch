@@ -5,7 +5,7 @@ on:
 permissions:
   contents: read
 jobs:
-  mac:
+  test:
     strategy:
       fail-fast: false
       matrix:
@@ -13,12 +13,35 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           persist-credentials: false
-      - run: sw_vers; uname -m; clang --version
       - run: ./build.sh test
       - run: ./build.sh
       - run: ./Recorder/build.sh test
-      - run: ./Recorder/build.sh
       - run: ./Recorder/build.sh live
+  app:
+    runs-on: macos-26
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - run: ./Recorder/build.sh
+      - name: Run the app like a person would
+        run: |
+          records="$HOME/Library/Application Support/WriteWatch Recorder"
+          open build/写入记录.app
+          sleep 3
+          head -c 300000000 /dev/urandom > ~/Downloads/recorder-check
+          sleep 65
+          ps -axo pid,time,rss,comm | grep '[W]riteWatchRecorder'
+          pkill -TERM WriteWatchRecorder
+          sleep 2
+          if pgrep WriteWatchRecorder; then echo "still running"; exit 1; fi
+          ls -la "$records"
+          cut -c1-1200 "$records"/*.jsonl
+          test "$(grep -c '"t":' "$records"/*.jsonl)" -ge 2
+          echo "Privacy requests:"
+          log show --last 3m --style compact --predicate 'subsystem == "com.apple.TCC"' | grep -i 'recorder' | cut -c1-300 | head -20 || true
+          ls -t ~/Library/Logs/DiagnosticReports /Library/Logs/DiagnosticReports | grep -i recorder && exit 1 || true

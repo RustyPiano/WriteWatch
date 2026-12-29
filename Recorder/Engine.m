@@ -71,7 +71,10 @@ static void eventsArrived(ConstFSEventStreamRef stream, void *info, size_t count
     NSMutableDictionary<NSString *, NSNumber *> *_lastWrites;        // 退出进程的最后一段
     NSMutableDictionary<NSString *, NSString *> *_lastVia;
     NSMutableDictionary<NSString *, NSNumber *> *_paths;             // 等待处理的改动：路径 → 是否改名
-    NSUInteger _dropped;
+    NSUInteger _dropped, _beat;
+    uint64_t _swept;
+    NSMutableDictionary<NSNumber *, NSNumber *> *_scanned;           // 进程编号 → 上次查看打开文件的时间
+    NSMutableArray<FileEffect *> *_effects;
     NSMutableDictionary<NSString *, NSString *> *_folderOwner;
     NSMutableDictionary<NSString *, NSString *> *_appByWord;         // 应用标识或名字 → 来源
     NSMutableArray<NSDictionary *> *_recent;                         // 最近几次采样的写入
@@ -101,6 +104,9 @@ static void eventsArrived(ConstFSEventStreamRef stream, void *info, size_t count
         self->_lastWrites = [NSMutableDictionary dictionary];
         self->_lastVia = [NSMutableDictionary dictionary];
         self->_paths = [NSMutableDictionary dictionary];
+        self->_scanned = [NSMutableDictionary dictionary];
+        self->_effects = [NSMutableArray array];
+        self->_swept = self->_beat = 0;
         self->_folderOwner = [NSMutableDictionary dictionary];
         self->_appByWord = [NSMutableDictionary dictionary];
         self->_recent = [NSMutableArray array];
@@ -115,9 +121,9 @@ static void eventsArrived(ConstFSEventStreamRef stream, void *info, size_t count
         [self watchFiles];
         [self tick];
         self->_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER,0,0,self->_queue);
-        dispatch_source_set_timer(self->_timer,dispatch_time(DISPATCH_TIME_NOW,interval*NSEC_PER_SEC),interval*NSEC_PER_SEC,400*NSEC_PER_MSEC);
+        dispatch_source_set_timer(self->_timer,dispatch_time(DISPATCH_TIME_NOW,NSEC_PER_SEC),NSEC_PER_SEC,150*NSEC_PER_MSEC);
         __weak Engine *weak = self;
-        dispatch_source_set_event_handler(self->_timer,^{ @autoreleasepool { [weak tick]; } });
+        dispatch_source_set_event_handler(self->_timer,^{ @autoreleasepool { [weak beat]; } });
         dispatch_resume(self->_timer);
     });
 }
@@ -188,7 +194,7 @@ static void eventsArrived(ConstFSEventStreamRef stream, void *info, size_t count
 }
 - (void)watchExit:(ProcessCounter)process {
     NSNumber *key = @(process.pid);
-    if (_exits[key] || _exits.count>=300) return;
+    if (_exits[key] || _exits.count>=600) return;
     dispatch_source_t source = dispatch_source_create(DISPATCH_SOURCE_TYPE_PROC,process.pid,DISPATCH_PROC_EXIT,_queue);
     if (!source) return;
     __weak Engine *weak = self;
@@ -203,10 +209,7 @@ static void eventsArrived(ConstFSEventStreamRef stream, void *info, size_t count
     if (!proc_pid_rusage(key.intValue,RUSAGE_INFO_V2,(rusage_info_t *)&usage) && usage.ri_proc_start_abstime==start) {
         uint64_t rest = [_counters finish:(ProcessCounter){key.intValue,start,usage.ri_diskio_byteswritten}];
         NSArray *who = _names[key];
-        if (rest && who && [who[0] unsignedLongLongValue]==start) {
-            _lastWrites[who[1]] = @(_lastWrites[who[1]].doubleValue+rest);
-            if (who.count>2) _lastVia[who[1]] = who[2];
-        }
+        if (rest && who && [who[0] unsignedLongLongValue]==start) [self count:rest by:who];
     }
     dispatch_source_t source = _exits[key];
     if (source) dispatch_source_cancel(source);
@@ -283,14 +286,15 @@ static void eventsArrived(ConstFSEventStreamRef stream, void *info, size_t count
     if ([folder hasPrefix:[_home stringByAppendingString:@"/Library/"]]) owner = _appByWord[folder.lastPathComponent.lowercaseString];
     effect.how = 'n';
     if (!owner) { owner = _folderOwner[folder]; effect.how = 'd'; }
-    if (!owner) {
+    double bytes = MAX(0,effect.growth)+effect.replaced;
+    if (!owner && bytes>0) {
         NSMutableDictionary<NSString *, NSNumber *> *sums = [NSMutableDictionary dictionary];
         double total = 0;
         for (NSDictionary<NSString *, NSNumber *> *writes in _recent) for (NSString *name in writes) {
             sums[name] = @(sums[name].doubleValue+writes[name].doubleValue);
             total += writes[name].doubleValue;
         }
-        for (NSString *name in sums) if (total>=MB && sums[name].doubleValue>=total*0.8) owner = name;
+        for (NSString *name in sums) if (total>=MB && sums[name].doubleValue>=total*0.8 && bytes<=sums[name].doubleValue*1.2) owner = name;
         effect.how = 's';
     }
     if (owner) effect.source = owner;
@@ -299,16 +303,9 @@ static void eventsArrived(ConstFSEventStreamRef stream, void *info, size_t count
 
 #pragma mark 采样
 
-- (void)tick {
-    Tick *tick = [Tick new];
-    double raw = seconds(CLOCK_MONOTONIC_RAW), awake = seconds(CLOCK_UPTIME_RAW);
-    tick.wall = NSDate.date.timeIntervalSince1970;
-    tick.first = !_raw;
-    tick.elapsed = _raw ? raw-_raw : 0;
-    tick.awake = _raw ? awake-_awake : 0;
-    _raw = raw;
-    _awake = awake;
-
+// 每秒看一遍进程计数，尽量赶在短命进程退出前认出它们。
+- (void)sweep:(double)wall {
+    double raw = seconds(CLOCK_MONOTONIC_RAW);
     uint64_t start = mach_absolute_time();
     int capacity = proc_listallpids(NULL,0)+256;
     NSMutableData *buffer = [NSMutableData dataWithLength:capacity*sizeof(int)];
@@ -324,26 +321,52 @@ static void eventsArrived(ConstFSEventStreamRef stream, void *info, size_t count
     const ProcessCounter *list = readings.bytes;
     NSUInteger readable = readings.length/sizeof *list;
     NSDictionary<NSNumber *, NSNumber *> *deltas = [_counters update:list count:readable tick:start];
-
-    NSMutableDictionary<NSString *, NSNumber *> *writes = _lastWrites;
-    NSMutableDictionary<NSString *, NSString *> *via = _lastVia;
-    _lastWrites = [NSMutableDictionary dictionary];
-    _lastVia = [NSMutableDictionary dictionary];
-    NSMutableArray<FileEffect *> *effects = [NSMutableArray array];
     NSMutableSet *alive = [NSMutableSet setWithCapacity:readable];
     for (NSUInteger i=0;i<readable;i++) {
         NSNumber *key = @(list[i].pid), *delta = deltas[key];
         [alive addObject:key];
+        // 刚启动的进程先盯住，退出时还能补上最后一次读数
+        if (_swept && list[i].start>=_swept && !_exits[key]) { [self identity:list[i]]; [self watchExit:list[i]]; }
         if (!delta) continue;
         NSArray *who = [self identity:list[i]];
-        writes[who[1]] = @(writes[who[1]].doubleValue+delta.doubleValue);
-        if (who.count>2) via[who[1]] = who[2];
+        [self count:delta.doubleValue by:who];
         if (list[i].pid==_pid) self.ownBytes += delta.doubleValue;
         if (delta.unsignedLongLongValue<scanFrom) continue;
         [self watchExit:list[i]];
-        [self scanFilesOf:list[i].pid source:who[1] into:effects time:tick.wall];
+        if (_scanned[key] && raw-_scanned[key].doubleValue<interval-0.5) continue;
+        _scanned[key] = @(raw);
+        [self scanFilesOf:list[i].pid source:who[1] into:_effects time:wall];
     }
     for (NSNumber *key in _names.allKeys) if (![alive containsObject:key] && !_exits[key]) [_names removeObjectForKey:key];
+    for (NSNumber *key in _scanned.allKeys) if (![alive containsObject:key]) [_scanned removeObjectForKey:key];
+    _swept = start;
+}
+- (void)count:(double)bytes by:(NSArray *)who {
+    _lastWrites[who[1]] = @(_lastWrites[who[1]].doubleValue+bytes);
+    if (who.count>2) _lastVia[who[1]] = who[2];
+}
+
+- (void)beat {
+    if (++_beat%interval) [self sweep:NSDate.date.timeIntervalSince1970];
+    else [self tick];
+}
+- (void)tick {
+    Tick *tick = [Tick new];
+    double raw = seconds(CLOCK_MONOTONIC_RAW), awake = seconds(CLOCK_UPTIME_RAW);
+    tick.wall = NSDate.date.timeIntervalSince1970;
+    tick.first = !_raw;
+    tick.elapsed = _raw ? raw-_raw : 0;
+    tick.awake = _raw ? awake-_awake : 0;
+    _raw = raw;
+    _awake = awake;
+
+    [self sweep:tick.wall];
+    NSDictionary<NSString *, NSNumber *> *writes = _lastWrites;
+    NSDictionary<NSString *, NSString *> *via = _lastVia;
+    NSMutableArray<FileEffect *> *effects = _effects;
+    _lastWrites = [NSMutableDictionary dictionary];
+    _lastVia = [NSMutableDictionary dictionary];
+    _effects = [NSMutableArray array];
 
     [_recent addObject:[writes copy]];
     if (_recent.count>3) [_recent removeObjectAtIndex:0];
