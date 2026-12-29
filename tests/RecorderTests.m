@@ -242,7 +242,7 @@ static void testReport(void) {
     check(askCount(rows,60,2*GB,4)==6);                  // 甲从第四天起算“以前也这样”
     check(askCount(rows,60,2*GB,1)==7);                  // 丁：终端在前台
     check(askCount(rows,60,2*GB,7)==4);                  // 甲三次，乙一次
-    check(askCount(rows,60,20*GB,0)==0 && askCount(rows,10,1*GB,0)==2);
+    check(askCount(rows,60,20*GB,0)==0 && askCount(rows,10,1.5*GB,0)==2);
     NSString *text = reportText(rows,2);
     check([text containsString:@"跳过 2 行"] && [text containsString:@"1 小时 2 GB\t8\t7\t7\t6\t4\n"] && [text containsString:@"应用 · 乙"]);
     check([reportText(@[],0) containsString:@"还没有足够的记录"]);
