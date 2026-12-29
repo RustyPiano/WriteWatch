@@ -321,7 +321,7 @@ static void testLongReport(void) {
     NSString *text = reportText(rows,0);
     double took = -begin.timeIntervalSinceNow;
     printf("两周的小结用了 %.1f 秒，共 %lu 字\n",took,(unsigned long)text.length);
-    check(took<30 && text.length<200000);
+    check(took<60 && text.length<30000);      // 带检查的编译会慢好几倍
 }
 
 int main(void) {

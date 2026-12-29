@@ -9,6 +9,7 @@
 @property NSUInteger minutes;
 @property NSString *name;
 @property double total;
+@property NSMutableDictionary<NSNumber *, NSNumber *> *peaks;
 @property int loopTimes, loopMinutes;
 @property double loopSize;
 @end
@@ -18,6 +19,7 @@
         _name = name;
         _minutes = n;
         _total = total;
+        _peaks = [NSMutableDictionary dictionary];
         if (total<50*MB || !(wrote = calloc(n*7,sizeof(float)))) return self;
         front = wrote+n; own = front+n; placed = own+n; grew = placed+n; unsure = grew+n; replaced = unsure+n;
     }
@@ -194,9 +196,23 @@ static void replay(Timeline *line, Track *one, int window, double limit, int mas
 }
 static BOOL isSystem(NSString *name) { return [name hasPrefix:@"系统进程"]; }
 
+// 窗口里最多写过多少。从没到过限额的来源不用重放，小结能快很多。
+static double peak(Timeline *line, Track *one, int window) {
+    double sum = 0, best = 0;
+    for (NSInteger i=0;one->wrote && i<(NSInteger)line.minutes;i++) {
+        if (!line->skip[i]) sum += one->wrote[i];
+        if (i>=window && !line->skip[i-window]) sum -= one->wrote[i-window];
+        best = MAX(best,sum);
+    }
+    return best;
+}
 static NSUInteger asks(Timeline *line, int window, double limit, int mask) {
     __block NSUInteger n = 0;
-    for (Track *one in line.tracks.allValues) if (!isSystem(one.name)) @autoreleasepool { replay(line,one,window,limit,mask,^(Moment m){ n++; }); }
+    for (Track *one in line.tracks.allValues) if (!isSystem(one.name) && one.total>=limit) @autoreleasepool {
+        NSNumber *known = one.peaks[@(window)];
+        if (!known) one.peaks[@(window)] = known = @(peak(line,one,window));
+        if (known.doubleValue<limit) continue;
+        replay(line,one,window,limit,mask,^(Moment m){ n++; }); }
     return n;
 }
 NSUInteger askCount(NSArray<NSDictionary *> *rows, int window, double limit, int mask) {
@@ -279,7 +295,7 @@ NSString *reportText(NSArray<NSDictionary *> *rows, NSUInteger badLines) {
     for (Track *one in ranked) {
         if (!one->wrote) break;                    // 按总量排过，后面的更少
         NSInteger i = -(NSInteger)(((long long)(line.start+offset)%3600)/60);
-        for (;i<(NSInteger)line.minutes && lines<1500;i+=60) {
+        for (;i<(NSInteger)line.minutes && lines<400;i+=60) {
             double v[7] = {0};
             float *from[7] = {one->wrote,one->front,one->own,one->placed,one->grew,one->unsure,one->replaced};
             for (NSInteger j=MAX(0,i);j<MIN(i+60,(NSInteger)line.minutes);j++) for (int k=0;k<7;k++) v[k] += from[k][j];
@@ -290,6 +306,6 @@ NSString *reportText(NSArray<NSDictionary *> *rows, NSUInteger badLines) {
         }
     }
     if (!lines) [out appendString:@"没有超过 50 MB 的小时\n"];
-    if (lines>=1500) [out appendString:@"明细太长，写入较少的来源没有列完\n"];
+    if (lines>=400) [out appendString:@"明细太长，写入较少的来源没有列完\n"];
     return out;
 }
