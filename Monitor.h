@@ -13,6 +13,9 @@ NSString *sizeText(double bytes);
 NSString *displayName(NSString *source);
 NSArray<NSString *> *rankedApps(WriteAmounts values);
 BOOL recentFeishuFiles(void);
+DiskCounters diskTotals(void);
+NSNumber *swapUsed(void);
+NSString *processSource(int pid);
 
 @interface Sample : NSObject
 @property double time;

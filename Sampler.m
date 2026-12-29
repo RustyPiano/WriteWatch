@@ -21,7 +21,7 @@ static BOOL isInternalSSD(io_registry_entry_t driver) {
         && [characteristics[@kIOPropertyMediumTypeKey] isEqual:@kIOPropertyMediumTypeSolidStateKey];
 }
 
-static DiskCounters diskTotals(void) {
+DiskCounters diskTotals(void) {
     io_iterator_t devices;
     if (IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching(kIOBlockStorageDriverClass),
                                      &devices) != KERN_SUCCESS) return nil;
@@ -39,14 +39,14 @@ static DiskCounters diskTotals(void) {
     return totals.count ? totals : nil;
 }
 
-static NSNumber *swapUsed(void) {
+NSNumber *swapUsed(void) {
     struct xsw_usage usage = {0};
     size_t length = sizeof usage;
     if (sysctlbyname("vm.swapusage", &usage, &length, NULL, 0)) return nil;
     return @(usage.xsu_used);
 }
 
-static NSString *processSource(int pid) {
+NSString *processSource(int pid) {
     char path[PROC_PIDPATHINFO_MAXSIZE];
     if (proc_pidpath(pid, path, sizeof path) > 0) {
         NSString *full = [NSString stringWithUTF8String:path];

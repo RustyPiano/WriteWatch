@@ -1,0 +1,403 @@
+#import "Recorder.h"
+#import "../Monitor.h"
+#import <AppKit/AppKit.h>
+#import <CoreServices/CoreServices.h>
+#import <libproc.h>
+#import <mach/mach.h>
+#import <mach/mach_time.h>
+#import <stdatomic.h>
+#include <sys/mount.h>
+#include <sys/stat.h>
+
+enum { interval = 5, scanFrom = 256000, probesPerTick = 3000, waitingPaths = 30000, filesPerProcess = 4000 };
+
+static double seconds(clockid_t clock) { return clock_gettime_nsec_np(clock)/1e9; }
+
+static NSString *cleanPath(NSString *path) {
+    NSString *data = @"/System/Volumes/Data/";
+    return [path hasPrefix:data] ? [path substringFromIndex:data.length-1] : path;
+}
+// 稀疏文件（如虚拟机磁盘）按实际占用算。其余按长度算，因为刚写入的文件可能还没分配空间。
+static int64_t realSize(int64_t size, int64_t blocks) {
+    return size>1000000000 && blocks*512<size/2 ? blocks*512 : size;
+}
+static BOOL readFile(NSString *path, FileFact *fact) {
+    struct stat info;
+    if (lstat(path.fileSystemRepresentation,&info) || !S_ISREG(info.st_mode)) return NO;
+    *fact = (FileFact){info.st_ino,realSize(info.st_size,info.st_blocks),
+        info.st_mtimespec.tv_sec+info.st_mtimespec.tv_nsec/1e9,info.st_birthtimespec.tv_sec+info.st_birthtimespec.tv_nsec/1e9};
+    return YES;
+}
+static uint64_t swapWritten(void) {
+    vm_statistics64_data_t stats;
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    static mach_port_t host;
+    if (!host) host = mach_host_self();
+    if (host_statistics64(host,HOST_VM_INFO64,(host_info64_t)&stats,&count)) return 0;
+    return stats.swapouts*vm_kernel_page_size;
+}
+
+@interface Engine ()
+@property BOOL filesWatched;
+@property double todayBytes, ownBytes;
+- (void)changed:(NSArray<NSString *> *)paths flags:(const FSEventStreamEventFlags *)flags;
+@end
+
+static void eventsArrived(ConstFSEventStreamRef stream, void *info, size_t count, void *paths,
+                          const FSEventStreamEventFlags *flags, const FSEventStreamEventId *ids) {
+    [(__bridge Engine *)info changed:(__bridge NSArray *)paths flags:flags];
+}
+
+@implementation Engine {
+    dispatch_queue_t _queue;
+    dispatch_source_t _timer;
+    FSEventStreamRef _stream;
+    RecordStore *_store;
+    uint64_t _salt;
+    NSArray<NSString *> *_folders;
+    NSString *_home;
+    id<NSObject> _activity;
+
+    CounterBook *_counters;
+    MinuteBook *_minutes;
+    FileLedger *_files;
+    double _wall, _raw, _awake, _saved, _day;
+    DiskCounters _disks;
+    uint64_t _swap;
+    int _pid;
+
+    NSMutableDictionary<NSNumber *, dispatch_source_t> *_exits;      // 写得多的进程，退出时补最后一次读数
+    NSMutableDictionary<NSNumber *, NSArray *> *_names;              // 进程编号 → 启动时间、来源、上级 App
+    NSMutableDictionary<NSString *, NSNumber *> *_lastWrites;        // 退出进程的最后一段
+    NSMutableDictionary<NSString *, NSString *> *_lastVia;
+    NSMutableDictionary<NSString *, NSNumber *> *_paths;             // 等待处理的改动：路径 → 是否改名
+    NSUInteger _dropped;
+    NSMutableDictionary<NSString *, NSString *> *_folderOwner;
+    NSMutableDictionary<NSString *, NSString *> *_appByWord;         // 应用标识或名字 → 来源
+    NSMutableArray<NSDictionary *> *_recent;                         // 最近几次采样的写入
+    NSArray<NSDictionary *> *_ready;                                 // 已满一分钟、还没落盘
+}
+- (instancetype)initWithStore:(RecordStore *)store salt:(uint64_t)salt watching:(NSArray<NSString *> *)folders {
+    if ((self = [super init])) {
+        _store = store;
+        _salt = salt;
+        _folders = folders;
+        _home = NSHomeDirectory();
+        _pid = getpid();
+        _queue = dispatch_queue_create("local.mac.WriteWatch.Recorder",dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,QOS_CLASS_UTILITY,0));
+    }
+    return self;
+}
+
+- (void)start {
+    dispatch_sync(_queue,^{
+        if (self->_timer) return;
+        double now = NSDate.date.timeIntervalSince1970;
+        self->_counters = [CounterBook new];
+        self->_minutes = [MinuteBook new];
+        self->_files = [[FileLedger alloc] initWithTime:now salt:self->_salt probe:^BOOL(NSString *path, FileFact *fact) { return readFile(path,fact); }];
+        self->_exits = [NSMutableDictionary dictionary];
+        self->_names = [NSMutableDictionary dictionary];
+        self->_lastWrites = [NSMutableDictionary dictionary];
+        self->_lastVia = [NSMutableDictionary dictionary];
+        self->_paths = [NSMutableDictionary dictionary];
+        self->_folderOwner = [NSMutableDictionary dictionary];
+        self->_appByWord = [NSMutableDictionary dictionary];
+        self->_recent = [NSMutableArray array];
+        self->_disks = nil;
+        self->_raw = 0;
+        self->_saved = seconds(CLOCK_MONOTONIC_RAW);
+        // 只防止系统把后台计时器压得太稀，不妨碍休眠。
+        self->_activity = [NSProcessInfo.processInfo beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep reason:@"记录磁盘写入"];
+        NSOperatingSystemVersion os = NSProcessInfo.processInfo.operatingSystemVersion;
+        [self->_store append:@[@{@"t":@(now),@"start":@1,@"format":@1,
+            @"macos":[NSString stringWithFormat:@"%ld.%ld",(long)os.majorVersion,(long)os.minorVersion]}]];
+        [self watchFiles];
+        [self tick];
+        self->_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER,0,0,self->_queue);
+        dispatch_source_set_timer(self->_timer,dispatch_time(DISPATCH_TIME_NOW,interval*NSEC_PER_SEC),interval*NSEC_PER_SEC,400*NSEC_PER_MSEC);
+        __weak Engine *weak = self;
+        dispatch_source_set_event_handler(self->_timer,^{ @autoreleasepool { [weak tick]; } });
+        dispatch_resume(self->_timer);
+    });
+}
+- (void)stop {
+    dispatch_sync(_queue,^{
+        if (!self->_timer) return;
+        dispatch_source_cancel(self->_timer);
+        self->_timer = nil;
+        if (self->_stream) {
+            FSEventStreamStop(self->_stream);
+            FSEventStreamInvalidate(self->_stream);
+            FSEventStreamRelease(self->_stream);
+            self->_stream = NULL;
+            self.filesWatched = NO;
+        }
+        [self tick];
+        for (dispatch_source_t exit in self->_exits.allValues) dispatch_source_cancel(exit);
+        [self->_exits removeAllObjects];
+        [self saveNow];
+        [NSProcessInfo.processInfo endActivity:self->_activity];
+        self->_activity = nil;
+    });
+}
+- (void)save {
+    dispatch_sync(_queue,^{ if (self->_timer) [self saveNow]; });
+}
+- (void)saveNow {
+    [_store append:[_ready ?: @[] arrayByAddingObjectsFromArray:[_minutes flush]]];
+    _ready = nil;
+    _saved = seconds(CLOCK_MONOTONIC_RAW);
+}
+
+#pragma mark 来源
+
+- (NSString *)sourceName:(int)pid {
+    NSString *source = processSource(pid);
+    // 读不到路径时原函数会带上进程编号，去掉它才能归到一起。
+    NSRange tail = [source rangeOfString:@" \\([0-9]+\\)$" options:NSRegularExpressionSearch];
+    if (tail.location!=NSNotFound) source = [source substringToIndex:tail.location];
+    if ([source hasPrefix:@"进程 "]) source = @"未知进程";
+    NSString *name = displayName(source);
+    if ([source hasSuffix:@".app"]) {
+        _appByWord[source.lastPathComponent.stringByDeletingPathExtension.lowercaseString] = name;
+        NSString *identifier = [NSBundle bundleWithPath:source].bundleIdentifier.lowercaseString;
+        if (identifier) _appByWord[identifier] = name;
+    }
+    return name;
+}
+// 沿父进程往上找启动它的 App，例如终端里跑的编译。
+- (NSString *)appAbove:(int)pid {
+    for (int depth=0;depth<16;depth++) {
+        struct proc_bsdshortinfo info;
+        if (proc_pidinfo(pid,PROC_PIDT_SHORTBSDINFO,0,&info,sizeof info)!=sizeof info) return nil;
+        pid = info.pbsi_ppid;
+        if (pid<=1) return nil;
+        NSString *source = processSource(pid);
+        if ([source hasSuffix:@".app"]) return displayName(source);
+    }
+    return nil;
+}
+- (NSArray *)identity:(ProcessCounter)process {
+    NSArray *known = _names[@(process.pid)];
+    NSString *name = [self sourceName:process.pid];
+    // 同一个进程可能中途换成别的程序，名字变了就重新认。
+    if (known && [known[0] unsignedLongLongValue]==process.start && [known[1] isEqual:name]) return known;
+    NSString *above = [name hasPrefix:@"应用 · "] ? nil : [self appAbove:process.pid];
+    return _names[@(process.pid)] = above ? @[@(process.start),name,above] : @[@(process.start),name];
+}
+- (void)watchExit:(ProcessCounter)process {
+    NSNumber *key = @(process.pid);
+    if (_exits[key] || _exits.count>=300) return;
+    dispatch_source_t source = dispatch_source_create(DISPATCH_SOURCE_TYPE_PROC,process.pid,DISPATCH_PROC_EXIT,_queue);
+    if (!source) return;
+    __weak Engine *weak = self;
+    uint64_t start = process.start;
+    dispatch_source_set_event_handler(source,^{ [weak exited:key start:start]; });
+    _exits[key] = source;
+    dispatch_resume(source);
+}
+- (void)exited:(NSNumber *)key start:(uint64_t)start {
+    struct rusage_info_v2 usage = {0};
+    // 退出后到父进程回收之前，系统仍保留最终计数。回收得早就读不到，那一段会漏掉。
+    if (!proc_pid_rusage(key.intValue,RUSAGE_INFO_V2,(rusage_info_t *)&usage) && usage.ri_proc_start_abstime==start) {
+        uint64_t rest = [_counters finish:(ProcessCounter){key.intValue,start,usage.ri_diskio_byteswritten}];
+        NSArray *who = _names[key];
+        if (rest && who && [who[0] unsignedLongLongValue]==start) {
+            _lastWrites[who[1]] = @(_lastWrites[who[1]].doubleValue+rest);
+            if (who.count>2) _lastVia[who[1]] = who[2];
+        }
+    }
+    dispatch_source_t source = _exits[key];
+    if (source) dispatch_source_cancel(source);
+    [_exits removeObjectForKey:key];
+    [_names removeObjectForKey:key];
+}
+
+#pragma mark 文件
+
+- (void)watchFiles {
+    if (!_folders.count) return;
+    FSEventStreamContext context = {0,(__bridge void *)self,NULL,NULL,NULL};
+    _stream = FSEventStreamCreate(NULL,eventsArrived,&context,(__bridge CFArrayRef)_folders,kFSEventStreamEventIdSinceNow,2,
+        kFSEventStreamCreateFlagFileEvents|kFSEventStreamCreateFlagUseCFTypes|kFSEventStreamCreateFlagIgnoreSelf);
+    if (!_stream) return;
+    FSEventStreamSetDispatchQueue(_stream,_queue);
+    if (FSEventStreamStart(_stream)) { self.filesWatched = YES; return; }
+    FSEventStreamInvalidate(_stream);
+    FSEventStreamRelease(_stream);
+    _stream = NULL;
+}
+- (void)changed:(NSArray<NSString *> *)paths flags:(const FSEventStreamEventFlags *)flags {
+    NSUInteger i = 0;
+    for (NSString *raw in paths) {
+        FSEventStreamEventFlags flag = flags[i++];
+        if (flag & (kFSEventStreamEventFlagMustScanSubDirs|kFSEventStreamEventFlagUserDropped|kFSEventStreamEventFlagKernelDropped)) { _dropped++; continue; }
+        if (!(flag & kFSEventStreamEventFlagItemIsFile)) continue;
+        if (!(flag & (kFSEventStreamEventFlagItemCreated|kFSEventStreamEventFlagItemRemoved|kFSEventStreamEventFlagItemRenamed|kFSEventStreamEventFlagItemModified))) continue;
+        NSString *path = cleanPath(raw);
+        if (!_paths[path] && _paths.count>=waitingPaths) { _dropped++; continue; }
+        BOOL renamed = (flag & kFSEventStreamEventFlagItemRenamed)!=0;
+        _paths[path] = @(renamed || _paths[path].boolValue);
+    }
+}
+- (void)scanFilesOf:(int)pid source:(NSString *)source into:(NSMutableArray<FileEffect *> *)effects time:(double)time {
+    int size = proc_pidinfo(pid,PROC_PIDLISTFDS,0,NULL,0);
+    if (size<=0) return;
+    NSMutableData *buffer = [NSMutableData dataWithLength:size+32*sizeof(struct proc_fdinfo)];
+    size = proc_pidinfo(pid,PROC_PIDLISTFDS,0,buffer.mutableBytes,(int)buffer.length);
+    if (size<=0) return;
+    struct proc_fdinfo *list = buffer.mutableBytes;
+    int count = MIN(size/(int)sizeof *list,filesPerProcess);
+    NSMutableSet *seen = [NSMutableSet set];
+    for (int i=0;i<count;i++) {
+        if (list[i].proc_fdtype!=PROX_FDTYPE_VNODE) continue;
+        struct vnode_fdinfowithpath info;
+        if (proc_pidfdinfo(pid,list[i].proc_fd,PROC_PIDFDVNODEPATHINFO,&info,sizeof info)!=sizeof info) continue;
+        struct vinfo_stat *file = &info.pvip.vip_vi.vi_stat;
+        if (!(info.pfi.fi_openflags & FWRITE) || !S_ISREG(file->vst_mode)) continue;
+        info.pvip.vip_path[MAXPATHLEN-1] = 0;
+        NSString *path = [NSString stringWithUTF8String:info.pvip.vip_path];
+        if (!path.length) continue;
+        path = cleanPath(path);
+        if ([seen containsObject:path]) continue;
+        [seen addObject:path];
+        FileFact fact = {file->vst_ino,realSize(file->vst_size,file->vst_blocks),
+            file->vst_mtime+file->vst_mtimensec/1e9,file->vst_birthtime+file->vst_birthtimensec/1e9};
+        FileEffect *effect = [_files open:path fact:fact time:time];
+        [self own:folderForPath(path,_home) by:source];
+        [_paths removeObjectForKey:path];
+        if (!effect) continue;
+        effect.source = source;
+        effect.how = 'o';
+        [effects addObject:effect];
+    }
+}
+- (void)own:(NSString *)folder by:(NSString *)source {
+    if (_folderOwner.count>5000) [_folderOwner removeAllObjects];
+    _folderOwner[folder] = source;
+}
+- (void)giveOwner:(FileEffect *)effect path:(NSString *)path {
+    NSString *folder = folderForPath(path,_home), *owner = nil;
+    // 目录名就是应用标识或名字时最可靠
+    if ([folder hasPrefix:[_home stringByAppendingString:@"/Library/"]]) owner = _appByWord[folder.lastPathComponent.lowercaseString];
+    effect.how = 'n';
+    if (!owner) { owner = _folderOwner[folder]; effect.how = 'd'; }
+    if (!owner) {
+        NSMutableDictionary<NSString *, NSNumber *> *sums = [NSMutableDictionary dictionary];
+        double total = 0;
+        for (NSDictionary<NSString *, NSNumber *> *writes in _recent) for (NSString *name in writes) {
+            sums[name] = @(sums[name].doubleValue+writes[name].doubleValue);
+            total += writes[name].doubleValue;
+        }
+        for (NSString *name in sums) if (total>=MB && sums[name].doubleValue>=total*0.8) owner = name;
+        effect.how = 's';
+    }
+    if (owner) effect.source = owner;
+    else effect.how = '?';
+}
+
+#pragma mark 采样
+
+- (void)tick {
+    Tick *tick = [Tick new];
+    double raw = seconds(CLOCK_MONOTONIC_RAW), awake = seconds(CLOCK_UPTIME_RAW);
+    tick.wall = NSDate.date.timeIntervalSince1970;
+    tick.first = !_raw;
+    tick.elapsed = _raw ? raw-_raw : 0;
+    tick.awake = _raw ? awake-_awake : 0;
+    _raw = raw;
+    _awake = awake;
+
+    uint64_t start = mach_absolute_time();
+    int capacity = proc_listallpids(NULL,0)+256;
+    NSMutableData *buffer = [NSMutableData dataWithLength:capacity*sizeof(int)];
+    int count = MIN(proc_listallpids(buffer.mutableBytes,(int)buffer.length),capacity);
+    int *pids = buffer.mutableBytes;
+    NSMutableData *readings = [NSMutableData dataWithCapacity:MAX(0,count)*sizeof(ProcessCounter)];
+    for (int i=0;i<count;i++) {
+        struct rusage_info_v2 usage = {0};
+        if (pids[i]<=0 || proc_pid_rusage(pids[i],RUSAGE_INFO_V2,(rusage_info_t *)&usage)) continue;
+        ProcessCounter one = {pids[i],usage.ri_proc_start_abstime,usage.ri_diskio_byteswritten};
+        [readings appendBytes:&one length:sizeof one];
+    }
+    const ProcessCounter *list = readings.bytes;
+    NSUInteger readable = readings.length/sizeof *list;
+    NSDictionary<NSNumber *, NSNumber *> *deltas = [_counters update:list count:readable tick:start];
+
+    NSMutableDictionary<NSString *, NSNumber *> *writes = _lastWrites;
+    NSMutableDictionary<NSString *, NSString *> *via = _lastVia;
+    _lastWrites = [NSMutableDictionary dictionary];
+    _lastVia = [NSMutableDictionary dictionary];
+    NSMutableArray<FileEffect *> *effects = [NSMutableArray array];
+    NSMutableSet *alive = [NSMutableSet setWithCapacity:readable];
+    for (NSUInteger i=0;i<readable;i++) {
+        NSNumber *key = @(list[i].pid), *delta = deltas[key];
+        [alive addObject:key];
+        if (!delta) continue;
+        NSArray *who = [self identity:list[i]];
+        writes[who[1]] = @(writes[who[1]].doubleValue+delta.doubleValue);
+        if (who.count>2) via[who[1]] = who[2];
+        if (list[i].pid==_pid) self.ownBytes += delta.doubleValue;
+        if (delta.unsignedLongLongValue<scanFrom) continue;
+        [self watchExit:list[i]];
+        [self scanFilesOf:list[i].pid source:who[1] into:effects time:tick.wall];
+    }
+    for (NSNumber *key in _names.allKeys) if (![alive containsObject:key] && !_exits[key]) [_names removeObjectForKey:key];
+
+    [_recent addObject:[writes copy]];
+    if (_recent.count>3) [_recent removeObjectAtIndex:0];
+
+    NSDictionary *batch = _paths;
+    if (_paths.count>probesPerTick) {
+        NSArray *some = [_paths.allKeys subarrayWithRange:NSMakeRange(0,probesPerTick)];
+        batch = [NSDictionary dictionaryWithObjects:[_paths objectsForKeys:some notFoundMarker:@NO] forKeys:some];
+        [_paths removeObjectsForKeys:some];
+    } else _paths = [NSMutableDictionary dictionary];
+    NSArray<FileEffect *> *changed = [_files changed:batch time:tick.wall];
+    NSArray<NSString *> *paths = _files.lastPaths;
+    for (NSUInteger i=0;i<changed.count;i++) [self giveOwner:changed[i] path:paths[i]];
+    [effects addObjectsFromArray:changed];
+
+    DiskCounters disks = diskTotals();
+    if (_disks && disks.count==_disks.count) {
+        double written = 0;
+        BOOL comparable = YES;
+        for (NSNumber *device in disks) {
+            if (!_disks[device] || [disks[device] compare:_disks[device]]==NSOrderedAscending) comparable = NO;
+            else written += disks[device].unsignedLongLongValue-_disks[device].unsignedLongLongValue;
+        }
+        if (comparable) {
+            tick.disk = @(written);
+            NSDateComponents *today = [NSCalendar.currentCalendar components:NSCalendarUnitDay fromDate:NSDate.date];
+            if (today.day!=_day) { _day = today.day; self.todayBytes = 0; }
+            self.todayBytes += written;
+        }
+    }
+    if (disks) _disks = disks;
+    uint64_t swap = swapWritten();
+    if (!tick.first && swap>=_swap) tick.swapOut = @(swap-_swap);
+    _swap = swap;
+    struct statfs volume;
+    if (!statfs(_home.fileSystemRepresentation,&volume)) tick.freeSpace = @((double)volume.f_bavail*volume.f_bsize);
+
+    tick.writes = writes;
+    tick.via = via;
+    tick.files = effects;
+    tick.skipped = _dropped;
+    _dropped = 0;
+    tick.front = self.front;
+    tick.active = CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateCombinedSessionState,kCGAnyInputEventType)<120;
+
+    NSArray *rows = [_minutes add:tick];
+    if (rows.count) [self keep:rows now:raw];
+}
+// 每 5 分钟写一次盘，自己少写一点。
+- (void)keep:(NSArray *)rows now:(double)raw {
+    _ready = _ready ? [_ready arrayByAddingObjectsFromArray:rows] : rows;
+    if (raw-_saved<295) return;
+    [_store append:_ready];
+    _ready = nil;
+    _saved = raw;
+}
+@end
