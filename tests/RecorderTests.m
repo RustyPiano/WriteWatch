@@ -309,6 +309,21 @@ static void testReport(void) {
     check(reportText(rows,0).length>0);
 }
 
+// 两周、两百个来源，小结要在几秒内出来
+static void testLongReport(void) {
+    NSMutableArray *rows = [NSMutableArray array];
+    for (int m=0;m<14*1440;m++) @autoreleasepool {
+        NSMutableDictionary *apps = [NSMutableDictionary dictionary];
+        for (int k=0;k<12;k++) apps[[NSString stringWithFormat:@"应用 · %d",(m/7*13+k*17)%200]] = @{@"w":@((k+1)*3*MB),@"to":@{@"cache":@[@(MB),@1]}};
+        [rows addObject:@{@"t":@(1767000000+m*60),@"s":@60,@"disk":@(200*MB),@"apps":apps}];
+    }
+    NSDate *begin = NSDate.date;
+    NSString *text = reportText(rows,0);
+    double took = -begin.timeIntervalSinceNow;
+    printf("两周的小结用了 %.1f 秒，共 %lu 字\n",took,(unsigned long)text.length);
+    check(took<30 && text.length<200000);
+}
+
 int main(void) {
     @autoreleasepool {
         testCounters();
@@ -317,6 +332,7 @@ int main(void) {
         testMinutes();
         testStore();
         testReport();
+        testLongReport();
         printf("Recorder tests passed (%d checks)\n",checks);
     }
     return 0;

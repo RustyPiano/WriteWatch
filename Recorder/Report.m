@@ -4,7 +4,7 @@
 // 每分钟一格的时间线。规则都在这上面重放。
 @interface Track : NSObject {
 @public
-    double *wrote, *front, *own, *placed, *grew, *unsure, *replaced;
+    float *wrote, *front, *own, *placed, *grew, *unsure, *replaced;     // 写得很少的来源不建，省内存
 }
 @property NSUInteger minutes;
 @property NSString *name;
@@ -13,11 +13,12 @@
 @property double loopSize;
 @end
 @implementation Track
-- (instancetype)initWithName:(NSString *)name minutes:(NSUInteger)n {
+- (instancetype)initWithName:(NSString *)name minutes:(NSUInteger)n total:(double)total {
     if ((self = [super init])) {
         _name = name;
         _minutes = n;
-        wrote = calloc(n*7,sizeof(double));
+        _total = total;
+        if (total<50*MB || !(wrote = calloc(n*7,sizeof(float)))) return self;
         front = wrote+n; own = front+n; placed = own+n; grew = placed+n; unsure = grew+n; replaced = unsure+n;
     }
     return self;
@@ -67,10 +68,14 @@ static Timeline *timeline(NSArray<NSDictionary *> *rows) {
         if (i%15==0) offset = [zone secondsFromGMTForDate:[NSDate dateWithTimeIntervalSince1970:t]];
         line->day[i] = (uint32_t)floor((t+offset)/86400);
     }
+    NSMutableDictionary<NSString *, NSNumber *> *totals = [NSMutableDictionary dictionary];
+    for (NSDictionary *row in minutes) {
+        if (number(row[@"t"])<line.start) continue;
+        NSDictionary *apps = table(row[@"apps"]);
+        for (NSString *name in apps) totals[name] = @(totals[name].doubleValue+number(table(apps[name])[@"w"]));
+    }
     NSMutableDictionary<NSString *, Track *> *tracks = [NSMutableDictionary dictionary];
-    Track *(^track)(NSString *) = ^(NSString *name) {
-        return tracks[name] ?: (tracks[name] = [[Track alloc] initWithName:name minutes:line.minutes]);
-    };
+    for (NSString *name in totals) tracks[name] = [[Track alloc] initWithName:name minutes:line.minutes total:totals[name].doubleValue];
     // 命令行工具算在启动它的 App 头上，判断“正在用”时要看那个 App。
     NSMutableDictionary *via = [NSMutableDictionary dictionary], *front = [NSMutableDictionary dictionary];
     for (NSDictionary *row in minutes) {
@@ -96,20 +101,21 @@ static Timeline *timeline(NSArray<NSDictionary *> *rows) {
         NSDictionary *apps = table(row[@"apps"]);
         for (NSString *name in apps) {
             NSDictionary *app = table(apps[name]);
-            Track *one = track(name);
+            Track *one = tracks[name];
             double w = number(app[@"w"]);
-            one->wrote[i] += w;
-            one.total += w;
             line.seen += w;
-            one->grew[i] += number(app[@"grow"]);
-            one->unsure[i] += number(app[@"unsure"]);
-            one->replaced[i] += number(app[@"old"]);
-            NSDictionary *to = table(app[@"to"]);
-            for (NSString *place in to) {
-                NSArray *entry = [to[place] isKindOfClass:NSArray.class] ? to[place] : nil;
-                double bytes = number(entry.firstObject);
-                one->placed[i] += bytes;
-                if (placeIsOwn(place)) one->own[i] += bytes;
+            if (one->wrote) {
+                one->wrote[i] += w;
+                one->grew[i] += number(app[@"grow"]);
+                one->unsure[i] += number(app[@"unsure"]);
+                one->replaced[i] += number(app[@"old"]);
+                NSDictionary *to = table(app[@"to"]);
+                for (NSString *place in to) {
+                    NSArray *entry = [to[place] isKindOfClass:NSArray.class] ? to[place] : nil;
+                    double bytes = number(entry.firstObject);
+                    one->placed[i] += bytes;
+                    if (placeIsOwn(place)) one->own[i] += bytes;
+                }
             }
             NSArray *loop = [app[@"loop"] isKindOfClass:NSArray.class] ? app[@"loop"] : nil;
             if (loop.count==3 && number(loop[1])>=1) {
@@ -124,6 +130,7 @@ static Timeline *timeline(NSArray<NSDictionary *> *rows) {
         }
     }
     for (Track *one in tracks.allValues) {
+        if (!one->wrote) continue;
         for (NSString *name in [[NSSet setWithObject:one.name] setByAddingObjectsFromSet:via[one.name] ?: [NSSet set]]) {
             NSDictionary *seconds = front[name];
             for (NSNumber *i in seconds) one->front[i.unsignedIntegerValue] = MIN(60,one->front[i.unsignedIntegerValue]+number(seconds[i]));
@@ -140,7 +147,7 @@ typedef struct { NSUInteger minute; double bytes, front, own, placed, grew, unsu
 // 有理由就放过已经写下的这些，再写满一个限额才重新看，否则写完之后窗口一滑，理由没了，会平白多问一次。
 // 问过一次后，要停下来满 6 小时才会再问。
 static void replay(Timeline *line, Track *one, int window, double limit, int mask, void (^ask)(Moment)) {
-    if (one.total<limit) return;
+    if (one.total<limit || !one->wrote) return;
     double sum = 0, fresh = 0, frontHour = 0, own = 0, placed = 0, grew = 0, unsure = 0;
     double best = 0, last = 0, today = 0, recorded = 0;      // 之前各天的最高值；昨天、今天的最高值；今天的记录时长
     NSUInteger days = 0, turned = 0;
@@ -220,7 +227,7 @@ NSString *reportText(NSArray<NSDictionary *> *rows, NSUInteger badLines) {
         return a.total==b.total ? [a.name compare:b.name] : a.total<b.total ? NSOrderedDescending : NSOrderedAscending;
     }];
     double placed = 0, wrote = 0;
-    for (Track *one in ranked) for (NSUInteger i=0;i<line.minutes;i++) {
+    for (Track *one in ranked) for (NSUInteger i=0;one->wrote && i<line.minutes;i++) {
         wrote += one->wrote[i];
         placed += MIN(one->placed[i],one->wrote[i]);
     }
@@ -270,10 +277,11 @@ NSString *reportText(NSArray<NSDictionary *> *rows, NSUInteger badLines) {
     NSUInteger lines = 0;
     NSTimeInterval offset = [NSTimeZone.localTimeZone secondsFromGMTForDate:[NSDate dateWithTimeIntervalSince1970:line.start]];
     for (Track *one in ranked) {
+        if (!one->wrote) break;                    // 按总量排过，后面的更少
         NSInteger i = -(NSInteger)(((long long)(line.start+offset)%3600)/60);
         for (;i<(NSInteger)line.minutes && lines<1500;i+=60) {
             double v[7] = {0};
-            double *from[7] = {one->wrote,one->front,one->own,one->placed,one->grew,one->unsure,one->replaced};
+            float *from[7] = {one->wrote,one->front,one->own,one->placed,one->grew,one->unsure,one->replaced};
             for (NSInteger j=MAX(0,i);j<MIN(i+60,(NSInteger)line.minutes);j++) for (int k=0;k<7;k++) v[k] += from[k][j];
             if (v[0]<50*MB) continue;
             [out appendFormat:@"%@\t%@\t%.0f\t%.0f\t%.0f\t%.0f\t%.0f\t%.0f\t%.0f\n",when(line.start+i*60,@"MM-dd HH"),one.name,v[0]/MB,v[1]/60,
