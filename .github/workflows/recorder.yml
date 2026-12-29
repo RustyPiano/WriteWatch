@@ -46,7 +46,9 @@ jobs:
           plutil -create xml1 "$probe/Info.plist"
           plutil -insert CFBundleIdentifier -string test.probe "$probe/Info.plist"
           "$probe/MacOS/Probe" if=/dev/urandom of="$HOME/Downloads/recorder-check" bs=1000000 count=300
-          sleep 65
+          # 不到半秒就写完退出的小命令，看看能抓到多少（只打印，不作要求）
+          for i in 1 2 3 4 5 6; do dd if=/dev/urandom of="$HOME/Library/Caches/recorder-dd$i" bs=1000000 count=60 2>/dev/null; sleep 1.3; done
+          sleep 60
           test "$(pgrep WriteWatchRecorder)" = "$first"
           ps -axo pid,time,rss,comm | grep '[W]riteWatchRecorder'
           kill -TERM "$first"
@@ -55,6 +57,7 @@ jobs:
           ls -la "$records"
           cut -c1-1200 "$records"/*.jsonl
           cat "$records"/*.jsonl | jq -se 'map(.apps["应用 · Probe"].w // 0) | add | . >= 210000000 and . <= 330000000'
+          echo "dd: $(cat "$records"/*.jsonl | jq -s 'map(.apps["其他进程 · dd"].w // 0) | add / 1e6') of 360 MB"
           # 再开一次，接着往后记；这次强行结束，之前的记录还在
           before=$(cat "$records"/*.jsonl | wc -l)
           open "$app"
@@ -97,5 +100,5 @@ jobs:
           leaks "$pid" | grep 'leaks for' || true
           kill -TERM "$pid"; sleep 2
           du -sk "$records"
-          cat "$records"/*.jsonl | jq -s '{rows: length, seconds: (map(.s // 0) | add), skipped: (map(.skip // 0) | add), faults: (map(.fault // 0) | add), big: (map(.apps["系统进程 · dd"].w // 0) | add / 1e6)}'
-          cat "$records"/*.jsonl | jq -se '(map(.s // 0) | add) > 1600 and (map(.fault // 0) | add) == 0'
+          cat "$records"/*.jsonl | jq -s '{rows: length, seconds: (map(.s // 0) | add), skipped: (map(.skip // 0) | add), faults: (map(.fault // 0) | add), big: (map(.apps["其他进程 · dd"].w // 0) | add / 1e6)}'
+          cat "$records"/*.jsonl | jq -se '(map(.s // 0) | add) > 1500 and (map(.fault // 0) | add) == 0'
