@@ -34,7 +34,7 @@
 @property double start;
 @property NSUInteger minutes;
 @property NSDictionary<NSString *, Track *> *tracks;
-@property double seconds, gap, disk, seen, late, swap, missed, faults;
+@property double seconds, gap, disk, seen, late, swap, missed, faults, loose;
 @property NSUInteger starts;
 @end
 @implementation Timeline
@@ -86,6 +86,7 @@ static Timeline *timeline(NSArray<NSDictionary *> *rows) {
         line.seen += number(row[@"rest"]);
         for (id bytes in table(row[@"late"]).allValues) { line.late += number(bytes); line.seen += number(bytes); }
         line->recorded[i] += number(row[@"s"]);
+        for (id entry in table(row[@"loose"]).allValues) if ([entry isKindOfClass:NSArray.class]) line.loose += number([entry firstObject]);
         if (row[@"wake"]) line->skip[i] = 1;
         NSDictionary *who = table(row[@"front"]);
         for (NSString *name in who) {
@@ -223,7 +224,7 @@ NSString *reportText(NSArray<NSDictionary *> *rows, NSUInteger badLines) {
         wrote += one->wrote[i];
         placed += MIN(one->placed[i],one->wrote[i]);
     }
-    [out appendFormat:@"看清去向的写入约占 %@（原地改写看不出写了多少，不算在内），来不及看的文件改动至少 %.0f 个\n",percent(placed,wrote),line.missed];
+    [out appendFormat:@"看清去向的写入约占 %@（原地改写看不出写了多少，不算在内），认不出是谁写的文件共 %@，来不及看的文件改动至少 %.0f 个\n",percent(placed,wrote),sizeText(line.loose),line.missed];
 
     [out appendString:@"\n一、每套规则会问你几次（不含系统进程；问过之后停下来满 6 小时，再超过才另算一次）\n"];
     [out appendString:@"超过多少\t只看多少\t加上在用\t加上自己的文件夹\t加上以前也这样\t三条都加\n"];

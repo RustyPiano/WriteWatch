@@ -269,6 +269,9 @@ static void testReport(void) {
     check(askCount(rows,60,20*GB,0)==0 && askCount(rows,10,1.5*GB,0)==2);
     NSString *text = reportText(rows,2);
     check([text containsString:@"跳过 2 行"] && [text containsString:@"1 小时 2 GB\t8\t7\t7\t6\t4\n"] && [text containsString:@"应用 · 乙"]);
+    NSMutableDictionary *strange = [rows[0] mutableCopy];
+    strange[@"loose"] = @{@"cache":@[@(300*MB),@2],@"x":@3};
+    check([reportText([@[strange] arrayByAddingObjectsFromArray:rows],0) containsString:@"认不出是谁写的文件共 300.0 MB"]);
     check([reportText(@[],0) containsString:@"还没有足够的记录"]);
     // 写完时你正在用，之后停下不写了：窗口滑过去也不能再问
     [rows removeAllObjects];
