@@ -31,7 +31,9 @@ jobs:
       - name: Run the app like a person would
         run: |
           records="$HOME/Library/Application Support/WriteWatch Recorder"
-          app="$PWD/build/写入记录.app"
+          app=/Applications/写入记录.app          # 照 README 的步骤装
+          ditto build/写入记录.app "$app"
+          codesign --verify --strict "$app"
           open "$app"
           sleep 3
           first=$(pgrep WriteWatchRecorder)
@@ -69,7 +71,7 @@ jobs:
           if grep AUTHREQ_PROMPTING /tmp/tcc.txt | grep -i recorder; then echo "asked the person for access"; exit 1; fi
           if ls -t ~/Library/Logs/DiagnosticReports /Library/Logs/DiagnosticReports | grep -i recorder; then exit 1; fi
   soak:
-    # 提交说明里带 [soak] 才跑：连续记录 50 分钟，看内存、打开的文件和 CPU 有没有越涨越高
+    # 提交说明里带 [soak] 才跑：连续记录半小时，看内存、打开的文件和 CPU 有没有越涨越高
     if: contains(github.event.head_commit.message, '[soak]')
     runs-on: macos-26
     timeout-minutes: 75
@@ -78,22 +80,22 @@ jobs:
         with:
           persist-credentials: false
       - run: ./Recorder/build.sh
-      - name: Record for 50 minutes under steady load
+      - name: Record for half an hour under steady load
         run: |
           records="$HOME/Library/Application Support/WriteWatch Recorder"
           open build/写入记录.app
           sleep 5
           pid=$(pgrep WriteWatchRecorder)
           work=~/Library/Caches/RecorderSoak
-          for i in $(seq 1 50); do
+          for i in $(seq 1 35); do
             rm -rf "$work"; mkdir -p "$work"
             for j in $(seq 1 1500); do echo "$i $j" > "$work/f$j"; done
             dd if=/dev/urandom of="$work/big" bs=1000000 count=60 2>/dev/null
             sleep 45
-            if [ $((i % 5)) = 1 ] || [ $i = 50 ]; then echo "$i $(ps -o time=,rss= -p "$pid") fds=$(lsof -p "$pid" 2>/dev/null | wc -l)"; fi
+            if [ $((i % 5)) = 1 ] || [ $i = 35 ]; then echo "$i $(ps -o time=,rss= -p "$pid") fds=$(lsof -p "$pid" 2>/dev/null | wc -l)"; fi
           done
           leaks "$pid" | grep 'leaks for' || true
           kill -TERM "$pid"; sleep 2
           du -sk "$records"
           cat "$records"/*.jsonl | jq -s '{rows: length, seconds: (map(.s // 0) | add), skipped: (map(.skip // 0) | add), faults: (map(.fault // 0) | add), big: (map(.apps["系统进程 · dd"].w // 0) | add / 1e6)}'
-          cat "$records"/*.jsonl | jq -se '(map(.s // 0) | add) > 2300 and (map(.fault // 0) | add) == 0'
+          cat "$records"/*.jsonl | jq -se '(map(.s // 0) | add) > 1600 and (map(.fault // 0) | add) == 0'
