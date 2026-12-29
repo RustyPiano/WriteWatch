@@ -60,6 +60,7 @@ NSString *folderForPath(NSString *path, NSString *home) {
 @interface FileState : NSObject {
 @public
     FileFact fact;
+    NSString *writer;
 }
 @end
 @implementation FileState
@@ -104,12 +105,17 @@ static NSNumber *identity(FileFact fact) { return @(fact.inode^(uint64_t)fact.de
     if ([_byInode[key] isEqual:path]) [_byInode removeObjectForKey:key];
     [_known removeObjectForKey:path];
 }
-- (void)remember:(NSString *)path fact:(FileFact)fact {
+- (void)remember:(NSString *)path fact:(FileFact)fact writer:(NSString *)writer {
     [self forget:path];
     FileState *state = [FileState new];
     state->fact = fact;
+    state->writer = writer;
     _known[path] = state;
     _byInode[identity(fact)] = path;
+}
+- (void)writer:(NSString *)source of:(NSString *)path {
+    FileState *state = _known[path];
+    if (state) state->writer = source;
 }
 - (FileEffect *)effect:(NSString *)path {
     FileEffect *effect = [FileEffect new];
@@ -135,13 +141,14 @@ static NSNumber *identity(FileFact fact) { return @(fact.inode^(uint64_t)fact.de
     effect.size = now.size;
     FileState *state = _known[path];
     if (state) {
+        effect.writer = state->writer;
         FileFact old = state->fact;
         if (same(old,now)) {
             if (old.modified==now.modified && old.size==now.size) return nil;
             effect.growth = now.size-old.size;
             effect.written = MAX(0,effect.growth);
             effect.again = effect.growth<=0;
-            [self remember:path fact:now];
+            [self remember:path fact:now writer:effect.writer];
             return effect;
         }
         // 保存时常见的做法：另写一个新文件，再换掉旧的。
@@ -156,6 +163,8 @@ static NSNumber *identity(FileFact fact) { return @(fact.inode^(uint64_t)fact.de
         if (moved && ![self stillAt:from fact:now]) {
             // 临时文件改名而来。它的内容在写入时已经算过，这里只减去被换掉的旧文件。
             effect.growth -= moved->fact.size;
+            effect.writer = moved->writer;
+            effect.settled = now.size==moved->fact.size;
             // 从临时目录挪进来的，算作写到了这里
             effect.written = [placeForPath(from,_home) isEqual:effect.place] ? MAX(0,now.size-moved->fact.size) : now.size;
             [self forget:from];
@@ -163,20 +172,20 @@ static NSNumber *identity(FileFact fact) { return @(fact.inode^(uint64_t)fact.de
         } else if (moved) {
             effect.growth = effect.replaced = effect.written = 0;      // 同一个文件的另一个名字
             effect.again = NO;
-            [self remember:path fact:now];
+            [self remember:path fact:now writer:effect.writer];
             return effect;
         }
         if (!state) effect.growth += now.size;
     } else if (!state) {
         BOOL fresh = now.born>=_since;
         if (!fresh) {
-            [self remember:path fact:now];
+            [self remember:path fact:now writer:effect.writer];
             return effect;                            // 早就有的文件，先取基线
         }
         effect.growth = effect.written = now.size;
         if (renamed) effect.unsure = now.size;
     }
-    [self remember:path fact:now];
+    [self remember:path fact:now writer:effect.writer];
     return effect;
 }
 - (NSArray<FileEffect *> *)changed:(NSDictionary<NSString *, NSNumber *> *)renamedByPath time:(double)time {
@@ -196,6 +205,8 @@ static NSNumber *identity(FileFact fact) { return @(fact.inode^(uint64_t)fact.de
         if (!state) continue;
         FileEffect *effect = [self effect:path];
         effect.growth = -state->fact.size;
+        effect.writer = state->writer;
+        effect.settled = YES;
         [self forget:path];
         [effects addObject:effect];
         [paths addObject:path];

@@ -11,7 +11,7 @@
 #include <sys/mount.h>
 #include <sys/stat.h>
 
-enum { interval = 5, scanFrom = 256000, probesPerTick = 3000, waitingPaths = 30000, filesPerProcess = 4000 };
+enum { interval = 5, beatsPerSecond = 4, scanFrom = 256000, probesPerTick = 3000, waitingPaths = 30000, filesPerProcess = 4000 };
 
 static double seconds(clockid_t clock) { return clock_gettime_nsec_np(clock)/1e9; }
 
@@ -84,7 +84,9 @@ static void eventsArrived(ConstFSEventStreamRef stream, void *info, size_t count
     NSMutableDictionary<NSString *, NSNumber *> *_paths;             // 等待处理的改动：路径 → 是否改名
     NSUInteger _dropped, _beat;
     uint64_t _swept;
+    NSMutableDictionary<NSNumber *, NSNumber *> *_hot;               // 刚启动或正在大量写入的进程 → 盯到第几拍
     NSMutableDictionary<NSNumber *, NSNumber *> *_scanned;           // 进程编号 → 上次查看打开文件的时间
+    NSMutableDictionary<NSNumber *, NSNumber *> *_unscanned;         // 进程编号 → 上次查看之后又写了多少
     NSMutableArray<FileEffect *> *_effects;
     NSMutableDictionary<NSString *, NSString *> *_folderOwner;
     NSMutableDictionary<NSString *, NSString *> *_appByWord;         // 应用标识或名字 → 来源
@@ -121,6 +123,8 @@ static void eventsArrived(ConstFSEventStreamRef stream, void *info, size_t count
         self->_paths = [NSMutableDictionary dictionary];
         self->_scanned = [NSMutableDictionary dictionary];
         self->_effects = [NSMutableArray array];
+        self->_unscanned = [NSMutableDictionary dictionary];
+        self->_hot = [NSMutableDictionary dictionary];
         self->_swept = self->_beat = 0;
         self->_folderOwner = [NSMutableDictionary dictionary];
         self->_appByWord = [NSMutableDictionary dictionary];
@@ -139,7 +143,7 @@ static void eventsArrived(ConstFSEventStreamRef stream, void *info, size_t count
         [self watchFiles];
         [self tick];
         self->_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER,0,0,self->_queue);
-        dispatch_source_set_timer(self->_timer,dispatch_time(DISPATCH_TIME_NOW,NSEC_PER_SEC),NSEC_PER_SEC,150*NSEC_PER_MSEC);
+        dispatch_source_set_timer(self->_timer,dispatch_time(DISPATCH_TIME_NOW,NSEC_PER_SEC),NSEC_PER_SEC/beatsPerSecond,50*NSEC_PER_MSEC);
         __weak Engine *weak = self;
         dispatch_source_set_event_handler(self->_timer,^{ @autoreleasepool { [weak beat]; } });
         dispatch_resume(self->_timer);
@@ -176,6 +180,12 @@ static void eventsArrived(ConstFSEventStreamRef stream, void *info, size_t count
 
 #pragma mark 来源
 
+- (NSString *)shortName:(int)pid {
+    struct proc_bsdshortinfo info;
+    if (proc_pidinfo(pid,PROC_PIDT_SHORTBSDINFO,1,&info,sizeof info)!=sizeof info) return @"";
+    info.pbsi_comm[MAXCOMLEN-1] = 0;
+    return [NSString stringWithUTF8String:info.pbsi_comm] ?: @"";
+}
 - (NSString *)sourceName:(int)pid {
     NSString *source = processSource(pid);
     // 读不到路径时原函数会带上进程编号，去掉它才能归到一起。
@@ -183,10 +193,7 @@ static void eventsArrived(ConstFSEventStreamRef stream, void *info, size_t count
     if (tail.location!=NSNotFound) source = [source substringToIndex:tail.location];
     if ([source hasPrefix:@"进程 "]) {
         // 已经退出、还没被回收的进程只剩一个短名字
-        struct proc_bsdshortinfo info;
-        BOOL named = proc_pidinfo(pid,PROC_PIDT_SHORTBSDINFO,1,&info,sizeof info)==sizeof info;
-        info.pbsi_comm[MAXCOMLEN-1] = 0;
-        source = (named ? [NSString stringWithUTF8String:info.pbsi_comm] : nil) ?: @"";
+        source = [self shortName:pid];
         if (!source.length) source = @"已退出的进程";
     }
     NSString *name = displayName(source);
@@ -231,13 +238,25 @@ static void eventsArrived(ConstFSEventStreamRef stream, void *info, size_t count
     _exits[key] = source;
     dispatch_resume(source);
 }
+// 刚启动时可能还挂着上级（如 zsh）的名字，来不及再认一次就退出了。系统还留着它最后的短名字。
+- (NSArray *)lastNameOf:(int)pid start:(uint64_t)start known:(NSArray *)who {
+    static mach_timebase_info_data_t base;
+    if (!base.denom) mach_timebase_info(&base);
+    double age = (double)(mach_absolute_time()-start)*base.numer/base.denom/1e9;
+    if (age>3 || [who[1] hasPrefix:@"应用 · "]) return who;
+    NSString *name = [self shortName:pid], *known = [who[1] componentsSeparatedByString:@" · "].lastObject;
+    if (!name.length || [known hasPrefix:name]) return who;
+    NSMutableArray *fixed = [who mutableCopy];
+    fixed[1] = displayName(name);
+    return fixed;
+}
 - (void)exited:(NSNumber *)key start:(uint64_t)start {
     struct rusage_info_v2 usage = {0};
     // 退出后到父进程回收之前，系统仍保留最终计数。回收得早就读不到，那一段会漏掉。
     if (!proc_pid_rusage(key.intValue,RUSAGE_INFO_V2,(rusage_info_t *)&usage) && usage.ri_proc_start_abstime==start) {
-        uint64_t rest = [_counters finish:(ProcessCounter){key.intValue,start,usage.ri_diskio_byteswritten}];
+        uint64_t rest = [_counters peek:(ProcessCounter){key.intValue,start,usage.ri_diskio_byteswritten}];
         NSArray *who = _names[key];
-        if (rest && who && [who[0] unsignedLongLongValue]==start) [self count:rest by:who];
+        if (rest && who && [who[0] unsignedLongLongValue]==start) [self count:rest by:[self lastNameOf:key.intValue start:start known:who]];
     }
     dispatch_source_t source = _exits[key];
     if (source) dispatch_source_cancel(source);
@@ -304,6 +323,7 @@ static void eventsArrived(ConstFSEventStreamRef stream, void *info, size_t count
         if (!effect) continue;
         effect.source = source;
         effect.how = 'o';
+        [_files writer:source of:path];
         [effects addObject:effect];
     }
 }
@@ -335,12 +355,15 @@ static void eventsArrived(ConstFSEventStreamRef stream, void *info, size_t count
     // 目录名就是应用标识或名字时最可靠
     if ([folder hasPrefix:[_home stringByAppendingString:@"/Library/"]]) owner = _appByWord[folder.lastPathComponent.lowercaseString];
     effect.how = 'n';
+    if (!owner && effect.settled && effect.writer) { owner = effect.writer; effect.how = 'f'; }
     // 排队太久的改动，当时谁在写已经查不到了
     if (!owner && !late) {
         double bytes = effect.written;
-        // 写量不够的来源不可能写出这个文件。先看同目录的老主顾，再看是否只剩一个候选。
+        // 写量不够的来源不可能写出这个文件。先看之前写这个文件的和同目录的老主顾，再看是否只剩一个候选。
         NSString *regular = _folderOwner[folder];
-        if (_able[regular ?: @""].doubleValue>=MAX(1,bytes*0.9)) { owner = regular; effect.how = 'd'; }
+        double least = MAX(1,bytes*0.9);
+        if (_able[effect.writer ?: @""].doubleValue>=least) { owner = effect.writer; effect.how = 'f'; }
+        else if (_able[regular ?: @""].doubleValue>=least) { owner = regular; effect.how = 'd'; }
         else if (bytes>0) {
             NSUInteger able = 0;
             for (NSString *name in _able) {
@@ -353,7 +376,7 @@ static void eventsArrived(ConstFSEventStreamRef stream, void *info, size_t count
             effect.how = 's';
         }
     }
-    if (owner) { effect.source = owner; [self spend:effect.written of:owner]; }
+    if (owner) { effect.source = owner; [self spend:effect.written of:owner]; [_files writer:owner of:path]; }
     else effect.how = '?';
 }
 
@@ -383,28 +406,58 @@ static void eventsArrived(ConstFSEventStreamRef stream, void *info, size_t count
         [alive addObject:key];
         // 刚启动的进程先盯住，退出时还能补上最后一次读数
         if (_swept && list[i].start>=_swept && !_exits[key]) { [self identity:list[i]]; [self watchExit:list[i]]; }
-        if (!delta) continue;
-        NSArray *who = [self identity:list[i]];
-        [self count:delta.doubleValue by:who];
-        if (list[i].pid==_pid) self.ownBytes += delta.doubleValue;
-        if (delta.unsignedLongLongValue<scanFrom) continue;
-        [self watchExit:list[i]];
-        if (_scanned[key] && raw-_scanned[key].doubleValue<interval-0.5) continue;
+        if (delta) [self wrote:delta.unsignedLongLongValue process:list[i]];
+        // 攒够一定写入量才去看它打开了哪些文件，最多每 5 秒一次
+        if (_unscanned[key].unsignedLongLongValue<scanFrom || (_scanned[key] && raw-_scanned[key].doubleValue<interval-0.5)) continue;
         _scanned[key] = @(raw);
-        [self scanFilesOf:list[i].pid source:who[1] into:_effects time:wall];
+        [_unscanned removeObjectForKey:key];
+        [self scanFilesOf:list[i].pid source:[self identity:list[i]][1] into:_effects time:wall];
     }
     for (NSNumber *key in _names.allKeys) if (![alive containsObject:key] && !_exits[key]) [_names removeObjectForKey:key];
-    for (NSNumber *key in _scanned.allKeys) if (![alive containsObject:key]) [_scanned removeObjectForKey:key];
+    for (NSNumber *key in _hot.allKeys) if (_hot[key].unsignedIntegerValue<_beat) [_hot removeObjectForKey:key];
+    for (NSMutableDictionary *book in @[_scanned,_unscanned]) for (NSNumber *key in book.allKeys) if (![alive containsObject:key]) [book removeObjectForKey:key];
     _swept = start;
+}
+- (void)wrote:(uint64_t)bytes process:(ProcessCounter)process {
+    NSNumber *key = @(process.pid);
+    [self count:bytes by:[self identity:process]];
+    if (process.pid==_pid) self.ownBytes += bytes;
+    _unscanned[key] = @(_unscanned[key].unsignedLongLongValue+bytes);
+    if (bytes<scanFrom) return;
+    _hot[key] = @(_beat+2*beatsPerSecond);
+    [self watchExit:process];
 }
 - (void)count:(double)bytes by:(NSArray *)who {
     _lastWrites[who[1]] = @(_lastWrites[who[1]].doubleValue+bytes);
     if (who.count>2) _lastVia[who[1]] = who[2];
 }
 
+// 两次细看之间，只读刚启动的和正在大量写入的进程，免得它们一退出就查不到了。
+- (void)glance {
+    int pids[4096];
+    int count = MIN(proc_listallpids(pids,sizeof pids),4096);
+    for (int i=0;i<count;i++) {
+        NSNumber *key = @(pids[i]);
+        BOOL fresh = pids[i]>0 && ![_counters knows:pids[i]];
+        if (!fresh && _hot[key].unsignedIntegerValue<_beat) continue;
+        struct rusage_info_v2 usage = {0};
+        if (proc_pid_rusage(pids[i],RUSAGE_INFO_V2,(rusage_info_t *)&usage)) continue;
+        ProcessCounter now = {pids[i],usage.ri_proc_start_abstime,usage.ri_diskio_byteswritten};
+        if (fresh) {
+            if (now.start<_swept) continue;
+            _hot[key] = @(_beat+2*beatsPerSecond);
+            [self watchExit:now];
+        }
+        uint64_t bytes = [_counters peek:now];
+        if (bytes) [self wrote:bytes process:now];
+        else if (fresh) [self identity:now];
+    }
+}
 - (void)beat {
-    if (++_beat%interval) [self sweep:NSDate.date.timeIntervalSince1970];
-    else [self tick];
+    _beat++;
+    if (_beat%(interval*beatsPerSecond)==0) [self tick];
+    else if (_beat%beatsPerSecond==0) [self sweep:NSDate.date.timeIntervalSince1970];
+    else [self glance];
 }
 - (void)tick {
     Tick *tick = [Tick new];

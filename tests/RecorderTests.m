@@ -20,11 +20,14 @@ static void testCounters(void) {
     check(![book update:lower count:1 tick:4000].count);
     ProcessCounter back[] = {{13,900,9600}};
     check([[book update:back count:1 tick:5000][@13] longLongValue]==100); // 回升时不重复计算
-    check([book finish:(ProcessCounter){13,900,9900}]==300);
-    check([book finish:(ProcessCounter){13,900,9900}]==0);
+    check([book peek:(ProcessCounter){13,900,9900}]==300);
+    check([book peek:(ProcessCounter){13,900,9900}]==0);
     ProcessCounter zombie[] = {{13,900,9900}};
     check(![book update:zombie count:1 tick:6000].count);                  // 退出补过的部分不再算
-    check([book finish:(ProcessCounter){13,901,99999}]==0 && [book finish:(ProcessCounter){77,1,5}]==0);
+    check([book peek:(ProcessCounter){14,5999,99999}]==0 && [book peek:(ProcessCounter){77,1,5}]==0);
+    check(![book knows:77] && [book peek:(ProcessCounter){78,6500,5}]==5 && [book knows:78]);   // 两次之间启动的
+    ProcessCounter later[] = {{13,900,9900},{78,6500,25}};
+    check([[book update:later count:2 tick:7000][@78] longLongValue]==20);
 }
 
 static NSMutableDictionary<NSString *, NSArray *> *disk;
@@ -61,13 +64,15 @@ static void testFiles(void) {
     // 新文件替换：先写临时文件，再改名盖上去
     disk[temp] = @[@2,@80,@1003,@1003];
     e = one(l,@{temp:@NO});
-    check(e.growth==80 && e.written==80);
+    check(e.growth==80 && e.written==80 && !e.settled);
+    [l writer:@"甲" of:temp];
     [disk removeObjectForKey:temp];
     disk[file] = @[@2,@80,@1003,@1003];
     NSArray *both = [l changed:@{temp:@YES,file:@YES} time:0];
     check(both.count==1);
     e = both.firstObject;
-    check(e.growth==-80 && e.replaced==80 && !e.unsure && e.again && !e.written);        // 合计净增 0
+    check(e.growth==-80 && e.replaced==80 && !e.unsure && e.again && !e.written);
+    check(e.settled && [e.writer isEqual:@"甲"]);                          // 改名不是新写入，沿用原来的来源        // 合计净增 0
     // 一次通知里就换完了，看不到临时文件
     disk[file] = @[@3,@90,@1004,@1004];
     both = [l changed:@{temp:@YES,file:@YES} time:0];
@@ -75,7 +80,8 @@ static void testFiles(void) {
     e = both.firstObject;
     check(e.growth==10 && e.replaced==80 && !e.unsure && e.written==90);
     [disk removeObjectForKey:file];
-    check(one(l,@{file:@NO}).growth==-90);
+    e = one(l,@{file:@NO});
+    check(e.growth==-90 && e.settled);
 
     // 没见过的文件被替换：分不清是新建还是覆盖，要标出来
     l = ledger(1000);

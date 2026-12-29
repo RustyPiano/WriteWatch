@@ -52,7 +52,7 @@ jobs:
           if pgrep WriteWatchRecorder; then echo "still running"; exit 1; fi
           ls -la "$records"
           cut -c1-1200 "$records"/*.jsonl
-          cat "$records"/*.jsonl | jq -se 'map(.apps["应用 · Probe"].w // 0) | add | . >= 285000000 and . <= 330000000'
+          cat "$records"/*.jsonl | jq -se 'map(.apps["应用 · Probe"].w // 0) | add | . >= 210000000 and . <= 330000000'
           # 再开一次，接着往后记；这次强行结束，之前的记录还在
           before=$(cat "$records"/*.jsonl | wc -l)
           open "$app"

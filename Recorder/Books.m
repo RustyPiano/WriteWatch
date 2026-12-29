@@ -32,15 +32,19 @@
     _tick = tick;
     return deltas;
 }
-- (uint64_t)finish:(ProcessCounter)last {
+- (uint64_t)peek:(ProcessCounter)now {
     ProcessCounter old = {0};
-    NSData *before = _last[@(last.pid)];
-    if (!before) return 0;
+    NSNumber *key = @(now.pid);
+    NSData *before = _last[key];
     [before getBytes:&old length:sizeof old];
-    if (old.start!=last.start || last.bytes<=old.bytes) return 0;
-    _last[@(last.pid)] = [NSData dataWithBytes:&last length:sizeof last];
-    return last.bytes-old.bytes;
+    if (!before || old.start!=now.start) {
+        if (!_tick || !now.start || now.start<_tick) return 0;       // 不是刚启动的，留给下一次 update 取基线
+        old.bytes = 0;
+    } else if (now.bytes<=old.bytes) return 0;
+    _last[key] = [NSData dataWithBytes:&now length:sizeof now];
+    return now.bytes-old.bytes;
 }
+- (BOOL)knows:(int)pid { return _last[@(pid)]!=nil; }
 @end
 
 #pragma mark 分钟
