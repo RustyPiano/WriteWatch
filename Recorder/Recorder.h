@@ -75,6 +75,7 @@ typedef BOOL (^FileProbe)(NSString *path, FileFact *fact);
 @property NSString *front;                          // 前台 App
 @property BOOL active;                              // 最近两分钟有键盘或鼠标操作
 @property NSArray<FileEffect *> *files;
+@property NSUInteger faults;                        // 记录过程自己出错的次数
 @property NSUInteger skipped;                       // 文件太多，来不及看的数量
 @end
 

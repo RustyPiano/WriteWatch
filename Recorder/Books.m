@@ -93,6 +93,7 @@ static void place(NSMutableDictionary *into, FileEffect *effect) {
     if (tick.swapOut) bump(_row,@"swap",tick.swapOut.doubleValue);
     if (tick.freeSpace) _row[@"free"] = tick.freeSpace;
     if (tick.skipped) bump(_row,@"skip",tick.skipped);
+    if (tick.faults) bump(_row,@"fault",tick.faults);
     if (tick.front && tick.active && !interrupted) bump(_front,tick.front,tick.elapsed);
     for (NSString *source in tick.writes) {
         if (interrupted) { bump(_late,source,tick.writes[source].doubleValue); continue; }

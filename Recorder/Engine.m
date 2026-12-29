@@ -82,7 +82,7 @@ static void eventsArrived(ConstFSEventStreamRef stream, void *info, size_t count
     NSMutableDictionary<NSString *, NSNumber *> *_lastWrites;        // 退出进程的最后一段
     NSMutableDictionary<NSString *, NSString *> *_lastVia;
     NSMutableDictionary<NSString *, NSNumber *> *_paths;             // 等待处理的改动：路径 → 是否改名
-    NSUInteger _dropped, _beat;
+    NSUInteger _dropped, _faults, _beat;
     uint64_t _swept;
     uint8_t _seen[pidLimit];                                         // 上次细看时已经在的进程编号
     NSMutableDictionary<NSNumber *, NSNumber *> *_hot;               // 刚启动或正在大量写入的进程 → 盯到第几拍
@@ -170,7 +170,9 @@ static void eventsArrived(ConstFSEventStreamRef stream, void *info, size_t count
         if (self->_pending.count) {
             Tick *rest = [Tick new];
             rest.wall = NSDate.date.timeIntervalSince1970;
-            rest.files = [self->_pending valueForKey:@"firstObject"];
+            NSMutableArray *files = [NSMutableArray array];
+            for (NSArray *one in self->_pending) [files addObject:one[0]];
+            rest.files = files;
             NSArray *rows = [self->_minutes add:rest];
             self->_ready = [self->_ready ?: @[] arrayByAddingObjectsFromArray:rows];
             self->_pending = @[];
@@ -488,9 +490,15 @@ static void eventsArrived(ConstFSEventStreamRef stream, void *info, size_t count
 }
 - (void)beat {
     _beat++;
-    if (_beat%(interval*beatsPerSecond)==0) [self tick];
-    else if (_beat%beatsPerSecond==0) [self sweep:NSDate.date.timeIntervalSince1970];
-    else [self glance];
+    // 要连跑几天，一次意外不该让记录停掉。次数会写进小结，不会悄悄过去。
+    @try {
+        if (_beat%(interval*beatsPerSecond)==0) [self tick];
+        else if (_beat%beatsPerSecond==0) [self sweep:NSDate.date.timeIntervalSince1970];
+        else [self glance];
+    } @catch (NSException *problem) {
+        _faults++;
+        NSLog(@"写入记录内部出错：%@",problem.name);
+    }
 }
 - (void)tick {
     Tick *tick = [Tick new];
@@ -552,6 +560,8 @@ static void eventsArrived(ConstFSEventStreamRef stream, void *info, size_t count
     tick.files = effects;
     tick.skipped = _dropped;
     _dropped = 0;
+    tick.faults = _faults;
+    _faults = 0;
     tick.front = self.front;
     tick.active = idleSeconds()<120;
 

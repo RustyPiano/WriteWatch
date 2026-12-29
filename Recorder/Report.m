@@ -34,7 +34,7 @@
 @property double start;
 @property NSUInteger minutes;
 @property NSDictionary<NSString *, Track *> *tracks;
-@property double seconds, gap, disk, seen, late, swap, files, sure, missed;
+@property double seconds, gap, disk, seen, late, swap, missed, faults;
 @property NSUInteger starts;
 @end
 @implementation Timeline
@@ -82,6 +82,7 @@ static Timeline *timeline(NSArray<NSDictionary *> *rows) {
         line.disk += number(row[@"disk"]);
         line.swap += number(row[@"swap"]);
         line.missed += number(row[@"skip"]);
+        line.faults += number(row[@"fault"]);
         line.seen += number(row[@"rest"]);
         for (id bytes in table(row[@"late"]).allValues) { line.late += number(bytes); line.seen += number(bytes); }
         line->recorded[i] += number(row[@"s"]);
@@ -207,6 +208,7 @@ NSString *reportText(NSArray<NSDictionary *> *rows, NSUInteger badLines) {
     if (!line.minutes || line.seconds<60) return [out stringByAppendingString:@"还没有足够的记录，请再等几分钟。\n"];
     [out appendFormat:@"%@ 到 %@，共记录 %.1f 小时，休眠或中断 %.1f 小时，启动 %lu 次",when(line.start,@"yyyy-MM-dd HH:mm"),
         when(line.start+line.minutes*60,@"yyyy-MM-dd HH:mm"),line.seconds/3600,line.gap/3600,(unsigned long)line.starts];
+    if (line.faults) [out appendFormat:@"，记录过程出错 %.0f 次",line.faults];
     if (badLines) [out appendFormat:@"，跳过 %lu 行损坏的记录",(unsigned long)badLines];
     [out appendFormat:@"\n内置 SSD 共写入 %@，能看到的进程写入 %@，交换空间写出 %@\n",sizeText(line.disk),sizeText(line.seen),sizeText(line.swap)];
 

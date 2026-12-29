@@ -117,6 +117,9 @@ int main(int argc, const char *argv[]) {
         near("替换保存，换掉旧内容",sum(rows,tool(@"writer-replace"),@"old"),195*MB,205*MB);
         near("替换保存，净增",sum(rows,tool(@"writer-replace"),@"grow"),-5*MB,45*MB);
         near("损坏的行",bad*MB,0,0);
+        double faults = 0;
+        for (NSDictionary *row in rows) faults += [row[@"fault"] doubleValue];
+        near("内部出错",faults*MB,0,0);
         for (NSString *path in @[work,records,tools]) [files removeItemAtPath:path error:nil];
         near("",0,1,2);
     }
