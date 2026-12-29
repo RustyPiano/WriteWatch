@@ -17,6 +17,7 @@ typedef struct { int pid; uint64_t start, bytes; } ProcessCounter;
 #pragma mark 文件
 
 typedef struct {
+    uint32_t device;
     ino_t inode;
     int64_t size;
     double modified, born;
@@ -37,7 +38,8 @@ NSString *folderForPath(NSString *path, NSString *home);
 @property int64_t replaced;   // 整个换掉的旧内容
 @property int64_t unsure;     // 算进了 growth，但可能只是替换了没见过的旧文件
 @property int64_t size;
-@property BOOL again;         // 又写了一遍，但没有变大
+@property int64_t written;    // 看得见的写入量。原地改写看不出写了多少，记 0
+@property BOOL again;         // 整个换掉，或改了内容但没有变大
 @end
 
 typedef BOOL (^FileProbe)(NSString *path, FileFact *fact);
@@ -101,3 +103,4 @@ NSUInteger askCount(NSArray<NSDictionary *> *rows, int windowMinutes, double lim
 @property (readonly) double todayBytes, ownBytes;
 @property (readonly) BOOL filesWatched;
 @end
+double idleSeconds(void);

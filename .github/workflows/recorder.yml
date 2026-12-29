@@ -31,19 +31,69 @@ jobs:
       - name: Run the app like a person would
         run: |
           records="$HOME/Library/Application Support/WriteWatch Recorder"
-          open build/写入记录.app
+          app="$PWD/build/写入记录.app"
+          open "$app"
           sleep 3
-          head -c 300000000 /dev/urandom > ~/Downloads/recorder-check
+          first=$(pgrep WriteWatchRecorder)
+          open "$app"
+          # “下载”里的 App：能认出名字，又不能为此弹出授权询问
+          probe=~/Downloads/Probe.app/Contents
+          mkdir -p "$probe/MacOS"
+          cp /bin/dd "$probe/MacOS/Probe"
+          codesign --force --sign - "$probe/MacOS/Probe"
+          plutil -create xml1 "$probe/Info.plist"
+          plutil -insert CFBundleIdentifier -string test.probe "$probe/Info.plist"
+          "$probe/MacOS/Probe" if=/dev/urandom of="$HOME/Downloads/recorder-check" bs=1000000 count=300
           sleep 65
+          test "$(pgrep WriteWatchRecorder)" = "$first"
           ps -axo pid,time,rss,comm | grep '[W]riteWatchRecorder'
-          pkill -TERM WriteWatchRecorder
+          kill -TERM "$first"
           sleep 2
           if pgrep WriteWatchRecorder; then echo "still running"; exit 1; fi
           ls -la "$records"
           cut -c1-1200 "$records"/*.jsonl
-          test "$(grep -c '"t":' "$records"/*.jsonl)" -ge 2
+          cat "$records"/*.jsonl | jq -se 'map(.apps["应用 · Probe"].w // 0) | add | . >= 285000000 and . <= 330000000'
+          # 再开一次，接着往后记；这次强行结束，之前的记录还在
+          before=$(cat "$records"/*.jsonl | wc -l)
+          open "$app"
+          sleep 5
+          second=$(pgrep WriteWatchRecorder)
+          kill -KILL "$second"
+          cat "$records"/*.jsonl | jq -se --argjson n "$before" 'length > $n and (map(select(.start)) | length == 2)'
           echo "Privacy requests:"
-          log show --last 3m --style compact --predicate 'subsystem == "com.apple.TCC"' > /tmp/tcc.txt || true
-          grep -i 'AUTHREQ_CTX\|AUTHREQ_PROMPTING\|AUTHREQ_RESULT' /tmp/tcc.txt | grep -oE 'AUTHREQ_[A-Z]+|service=[A-Za-z]+|authValue=[0-9]|preflight=[a-z]+' | paste -sd' ' - | cut -c1-3000
-          if grep -i 'AUTHREQ_PROMPTING' /tmp/tcc.txt | grep -i recorder; then echo "asked the person for access"; exit 1; fi
-          ls -t ~/Library/Logs/DiagnosticReports /Library/Logs/DiagnosticReports | grep -i recorder && exit 1 || true
+          log show --last 4m --style compact --predicate 'subsystem == "com.apple.TCC"' > /tmp/tcc.txt || true
+          wc -l < /tmp/tcc.txt
+          ids=$(grep -i recorder /tmp/tcc.txt | grep -oE 'msgID=[0-9.]+' | sort -u || true)
+          for id in $ids; do grep "$id," /tmp/tcc.txt | grep AUTHREQ_CTX | grep -oE 'service=[A-Za-z]+|preflight=[a-z]+' | paste -sd' ' - || true; done | sort | uniq -c | tee /tmp/asked
+          if grep -v 'preflight=yes' /tmp/asked; then echo "a request that could prompt"; exit 1; fi
+          if grep AUTHREQ_PROMPTING /tmp/tcc.txt | grep -i recorder; then echo "asked the person for access"; exit 1; fi
+          if ls -t ~/Library/Logs/DiagnosticReports /Library/Logs/DiagnosticReports | grep -i recorder; then exit 1; fi
+  soak:
+    # 提交说明里带 [soak] 才跑：连续记录 50 分钟，看内存、打开的文件和 CPU 有没有越涨越高
+    if: contains(github.event.head_commit.message, '[soak]')
+    runs-on: macos-26
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - run: ./Recorder/build.sh
+      - name: Record for 50 minutes under steady load
+        run: |
+          records="$HOME/Library/Application Support/WriteWatch Recorder"
+          open build/写入记录.app
+          sleep 5
+          pid=$(pgrep WriteWatchRecorder)
+          work=~/Library/Caches/RecorderSoak
+          for i in $(seq 1 50); do
+            rm -rf "$work"; mkdir -p "$work"
+            for j in $(seq 1 1500); do echo "$i $j" > "$work/f$j"; done
+            dd if=/dev/urandom of="$work/big" bs=1000000 count=60 2>/dev/null
+            sleep 45
+            if [ $((i % 5)) = 1 ]; then echo "$i $(ps -o time=,rss= -p "$pid") fds=$(lsof -p "$pid" 2>/dev/null | wc -l)"; fi
+          done
+          leaks "$pid" | grep 'leaks for' || true
+          kill -TERM "$pid"; sleep 2
+          du -sk "$records"
+          cat "$records"/*.jsonl | jq -s '{rows: length, seconds: (map(.s // 0) | add), skipped: (map(.skip // 0) | add), big: (map(.apps["系统进程 · dd"].w // 0) | add / 1e6)}'
+          cat "$records"/*.jsonl | jq -se '(map(.s // 0) | add) > 2700'

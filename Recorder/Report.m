@@ -25,15 +25,20 @@
 - (void)dealloc { free(wrote); }
 @end
 
-@interface Timeline : NSObject
+@interface Timeline : NSObject {
+@public
+    uint8_t *skip;                          // 刚唤醒，不参与规则
+    uint32_t *day;
+    double *recorded;                       // 这一分钟里记录了几秒
+}
 @property double start;
 @property NSUInteger minutes;
 @property NSDictionary<NSString *, Track *> *tracks;
-@property NSMutableIndexSet *skipped;        // 刚唤醒，不参与短时判断
 @property double seconds, gap, disk, seen, late, swap, files, sure, missed;
 @property NSUInteger starts;
 @end
 @implementation Timeline
+- (void)dealloc { free(skip); free(day); free(recorded); }
 @end
 
 static double number(id value) { return [value isKindOfClass:NSNumber.class] ? [value doubleValue] : 0; }
@@ -46,13 +51,22 @@ static Timeline *timeline(NSArray<NSDictionary *> *rows) {
         if (row[@"start"]) line.starts++;
         else [minutes addObject:row];
     }
-    line.skipped = [NSMutableIndexSet indexSet];
     if (!minutes.count) { line.tracks = @{}; return line; }
     line.start = number(minutes.firstObject[@"t"]);
     double last = number([minutes.lastObject objectForKey:@"t"]);
     // 系统时间被大幅改动时，时间线会长得离谱。只取最近 40 天。
     if (last-line.start>40*86400) line.start = last-40*86400;
     line.minutes = (NSUInteger)((last-line.start)/60)+1;
+    line->skip = calloc(line.minutes,1);
+    line->day = calloc(line.minutes,sizeof *line->day);
+    line->recorded = calloc(line.minutes,sizeof(double));
+    NSTimeZone *zone = NSTimeZone.localTimeZone;
+    double offset = 0;
+    for (NSUInteger i=0;i<line.minutes;i++) @autoreleasepool {
+        double t = line.start+i*60;
+        if (i%15==0) offset = [zone secondsFromGMTForDate:[NSDate dateWithTimeIntervalSince1970:t]];
+        line->day[i] = (uint32_t)floor((t+offset)/86400);
+    }
     NSMutableDictionary<NSString *, Track *> *tracks = [NSMutableDictionary dictionary];
     Track *(^track)(NSString *) = ^(NSString *name) {
         return tracks[name] ?: (tracks[name] = [[Track alloc] initWithName:name minutes:line.minutes]);
@@ -70,7 +84,8 @@ static Timeline *timeline(NSArray<NSDictionary *> *rows) {
         line.missed += number(row[@"skip"]);
         line.seen += number(row[@"rest"]);
         for (id bytes in table(row[@"late"]).allValues) { line.late += number(bytes); line.seen += number(bytes); }
-        if (row[@"wake"]) [line.skipped addIndex:i];
+        line->recorded[i] += number(row[@"s"]);
+        if (row[@"wake"]) line->skip[i] = 1;
         NSDictionary *who = table(row[@"front"]);
         for (NSString *name in who) {
             NSMutableDictionary *seconds = front[name] ?: (front[name] = [NSMutableDictionary dictionary]);
@@ -116,47 +131,50 @@ static Timeline *timeline(NSArray<NSDictionary *> *rows) {
     return line;
 }
 
-static NSUInteger dayAt(Timeline *line, NSUInteger i) {
-    double local = line.start+i*60;
-    return (NSUInteger)floor((local+[NSTimeZone.localTimeZone secondsFromGMTForDate:[NSDate dateWithTimeIntervalSince1970:local]])/86400);
-}
-
 enum { useMask = 1, ownMask = 2, beforeMask = 4 };
 typedef struct { NSUInteger minute; double bytes, front, own, placed, grew, unsure, before; NSUInteger days; int reasons; } Moment;
 
-// 滑动窗口走一遍，超过限额就看有没有理由。同一来源 6 小时内只算一次。
+// 滑动窗口走一遍，超过限额就看有没有理由。
+// 有理由就放过已经写下的这些，再写满一个限额才重新看，否则写完之后窗口一滑，理由没了，会平白多问一次。
+// 问过一次后，要停下来满 6 小时才会再问。
 static void replay(Timeline *line, Track *one, int window, double limit, int mask, void (^ask)(Moment)) {
-    double sum = 0, frontHour = 0, own = 0, placed = 0, grew = 0, unsure = 0;
-    double best = 0, today = 0;                    // 之前各天的最高值，和今天到目前为止的最高值
-    NSUInteger days = 0, day = NSNotFound;
-    NSInteger quietUntil = -1;
+    if (one.total<limit) return;
+    double sum = 0, fresh = 0, frontHour = 0, own = 0, placed = 0, grew = 0, unsure = 0;
+    double best = 0, today = 0, recorded = 0;      // 之前各天的最高值；今天的最高值和记录时长
+    NSUInteger days = 0;
+    NSInteger quietUntil = -1, settled = -1;       // 到哪一分钟为止的写入已经放过
     for (NSUInteger i=0;i<line.minutes;i++) {
-        NSUInteger now = dayAt(line,i);
-        if (now!=day) {
-            if (day!=NSNotFound) { best = MAX(best,today); days++; }
-            today = 0;
-            day = now;
+        if (i && line->day[i]!=line->day[i-1]) {
+            best = MAX(best,today);
+            days += recorded>=6*3600;              // 记满 6 小时才算一天
+            today = recorded = 0;
         }
-        BOOL counted = ![line.skipped containsIndex:i];
-        sum += counted ? one->wrote[i] : 0;
+        recorded += line->recorded[i];
         frontHour += one->front[i];
-        own += one->own[i]; placed += one->placed[i]; grew += one->grew[i]; unsure += one->unsure[i];
-        if (i>=(NSUInteger)window) {
-            NSUInteger j = i-window;
-            sum -= [line.skipped containsIndex:j] ? 0 : one->wrote[j];
+        if (i>=60) frontHour -= one->front[i-60];
+        if (!line->skip[i]) {
+            sum += one->wrote[i]; fresh += one->wrote[i];
+            own += one->own[i]; placed += one->placed[i]; grew += one->grew[i]; unsure += one->unsure[i];
+        }
+        NSInteger j = (NSInteger)i-window;
+        if (j>=0 && !line->skip[j]) {
+            sum -= one->wrote[j];
+            if (j>settled) fresh -= one->wrote[j];
             own -= one->own[j]; placed -= one->placed[j]; grew -= one->grew[j]; unsure -= one->unsure[j];
         }
-        if (i>=60) frontHour -= one->front[i-60];
         today = MAX(today,sum);
-        if (sum<limit || (NSInteger)i<=quietUntil) {
-            if (sum>=limit) quietUntil = i+360;     // 还没停，就接着算同一次
+        if ((NSInteger)i<=quietUntil) {
+            if (sum>=limit) quietUntil = i+360;    // 还没停，就接着算同一次
             continue;
         }
+        if (fresh<limit) continue;
         Moment m = {i,sum,frontHour,own,placed,grew,unsure,best,days,0};
         if (frontHour>=600) m.reasons |= useMask;
         // 看清了至少两成去向，且一半以上在自己的文件夹里
         if (placed>=sum*0.2 && own>=placed*0.5) m.reasons |= ownMask;
         if (days>=3 && best>0 && sum<=best*1.5) m.reasons |= beforeMask;
+        fresh = 0;
+        settled = i;
         if (m.reasons & mask) continue;
         quietUntil = i+360;
         ask(m);
@@ -166,7 +184,7 @@ static BOOL isSystem(NSString *name) { return [name hasPrefix:@"系统进程"]; 
 
 static NSUInteger asks(Timeline *line, int window, double limit, int mask) {
     __block NSUInteger n = 0;
-    for (Track *one in line.tracks.allValues) if (!isSystem(one.name)) replay(line,one,window,limit,mask,^(Moment m){ n++; });
+    for (Track *one in line.tracks.allValues) if (!isSystem(one.name)) @autoreleasepool { replay(line,one,window,limit,mask,^(Moment m){ n++; }); }
     return n;
 }
 NSUInteger askCount(NSArray<NSDictionary *> *rows, int window, double limit, int mask) {
@@ -200,9 +218,9 @@ NSString *reportText(NSArray<NSDictionary *> *rows, NSUInteger badLines) {
         wrote += one->wrote[i];
         placed += MIN(one->placed[i],one->wrote[i]);
     }
-    [out appendFormat:@"看清去向的写入约占 %@，来不及看的文件改动 %.0f 个\n",percent(placed,wrote),line.missed];
+    [out appendFormat:@"看清去向的写入约占 %@（原地改写看不出写了多少，不算在内），来不及看的文件改动至少 %.0f 个\n",percent(placed,wrote),line.missed];
 
-    [out appendString:@"\n一、每套规则会问你几次（不含系统进程，同一来源 6 小时内只算一次）\n"];
+    [out appendString:@"\n一、每套规则会问你几次（不含系统进程；问过之后停下来满 6 小时，再超过才另算一次）\n"];
     [out appendString:@"超过多少\t只看多少\t加上在用\t加上自己的文件夹\t加上以前也这样\t三条都加\n"];
     for (NSNumber *window in @[@10,@60]) for (NSNumber *gb in @[@0.5,@1,@2,@5,@10]) {
         double limit = gb.doubleValue*GB;
@@ -211,7 +229,7 @@ NSString *reportText(NSArray<NSDictionary *> *rows, NSUInteger badLines) {
             (unsigned long)asks(line,w,limit,0),(unsigned long)asks(line,w,limit,useMask),(unsigned long)asks(line,w,limit,ownMask),
             (unsigned long)asks(line,w,limit,beforeMask),(unsigned long)asks(line,w,limit,useMask|ownMask|beforeMask)];
     }
-    [out appendString:@"“以前也这样”要先记满 3 天才会起作用。\n"];
+    [out appendString:@"“以前也这样”要先记满 3 天才会起作用，每天记录超过 6 小时才算一天。\n"];
 
     [out appendString:@"\n二、一小时写入超过 0.5 GB 的时候\n"];
     NSMutableArray *moments = [NSMutableArray array];
@@ -230,20 +248,19 @@ NSString *reportText(NSArray<NSDictionary *> *rows, NSUInteger badLines) {
     for (NSUInteger i=0;i<MIN(moments.count,60);i++) [out appendString:moments[i][1]];
     if (moments.count>60) [out appendFormat:@"另有 %lu 次未列出\n",(unsigned long)moments.count-60];
 
-    [out appendString:@"\n三、反复改写同一个文件\n"];
+    [out appendString:@"\n三、反复改写同一个文件（每 5 秒最多看到一次）\n"];
     BOOL any = NO;
     for (Track *one in ranked) {
         if (one.loopTimes<20 || one.loopSize*one.loopTimes<100*MB) continue;
         any = YES;
-        [out appendFormat:@"%@\t%d 分钟里改写 %d 次\t文件最大 %@\n",one.name,one.loopMinutes,one.loopTimes,sizeText(one.loopSize)];
+        [out appendFormat:@"%@\t%d 分钟里看到改写 %d 次\t文件最大 %@\n",one.name,one.loopMinutes,one.loopTimes,sizeText(one.loopSize)];
     }
     if (!any) [out appendString:@"没有\n"];
 
     [out appendString:@"\n四、写入最多的来源\n"];
     for (NSUInteger i=0;i<MIN(ranked.count,15);i++) [out appendFormat:@"%@\t%@\n",ranked[i].name,sizeText(ranked[i].total)];
 
-    // 供重新计算其他规则：来源、当天第几小时、写入、前台分钟、自己的文件夹、看清去向、净增、拿不准、换掉（MB）
-    [out appendString:@"\n五、按小时明细（MB，供重新计算规则）\n"];
+    [out appendString:@"\n五、按小时明细（只列写入超过 50 MB 的小时；依次是写入、前台分钟、自己的文件夹、看清去向、净增、拿不准、换掉，除分钟外单位都是 MB）\n"];
     NSUInteger lines = 0;
     NSTimeInterval offset = [NSTimeZone.localTimeZone secondsFromGMTForDate:[NSDate dateWithTimeIntervalSince1970:line.start]];
     for (Track *one in ranked) {
@@ -259,5 +276,6 @@ NSString *reportText(NSArray<NSDictionary *> *rows, NSUInteger badLines) {
         }
     }
     if (!lines) [out appendString:@"没有超过 50 MB 的小时\n"];
+    if (lines>=1500) [out appendString:@"明细太长，写入较少的来源没有列完\n"];
     return out;
 }

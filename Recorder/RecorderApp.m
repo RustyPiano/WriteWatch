@@ -13,6 +13,7 @@ static NSString *const pausedKey = @"Paused", *const saltKey = @"Salt";
     RecordStore *_store;
     Engine *_engine;
     NSDate *_started;
+    BOOL _reporting;
     dispatch_source_t _terminate;
 }
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
@@ -79,7 +80,7 @@ static NSString *const pausedKey = @"Paused", *const saltKey = @"Salt";
     } else [self line:@"已暂停" action:nil];
     if (_store.problem) [self line:[@"写不进记录：" stringByAppendingString:_store.problem] action:nil];
     [menu addItem:NSMenuItem.separatorItem];
-    [self line:@"拷贝小结" action:@selector(copyReport:)].toolTip = @"生成小结并放进剪贴板，粘贴给 Claude 就行。里面有 App 名称和写入量，没有文件名。";
+    [self line:_reporting ? @"正在生成小结…" : @"拷贝小结" action:_reporting ? nil : @selector(copyReport:)].toolTip = @"生成小结并放进剪贴板，粘贴给 Claude 就行。里面有 App 名称和写入量，没有文件名。";
     [self line:@"打开记录文件夹" action:@selector(openFolder:)];
     [menu addItem:NSMenuItem.separatorItem];
     [self line:_engine ? @"暂停记录" : @"继续记录" action:@selector(togglePause:)];
@@ -101,6 +102,8 @@ static NSString *const pausedKey = @"Paused", *const saltKey = @"Salt";
     [alert runModal];
 }
 - (void)copyReport:(id)sender {
+    if (_reporting) return;
+    _reporting = YES;
     [_engine save];
     RecordStore *store = _store;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
@@ -110,6 +113,7 @@ static NSString *const pausedKey = @"Paused", *const saltKey = @"Salt";
         NSString *path = [store.folder stringByAppendingPathComponent:@"小结.txt"];
         BOOL saved = [text writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
         dispatch_async(dispatch_get_main_queue(),^{
+            self->_reporting = NO;
             [NSPasteboard.generalPasteboard clearContents];
             BOOL copied = [NSPasteboard.generalPasteboard setString:text forType:NSPasteboardTypeString];
             [self say:copied ? @"小结已拷贝" : @"没能拷贝小结"
@@ -140,7 +144,7 @@ static NSString *const pausedKey = @"Paused", *const saltKey = @"Salt";
 - (void)deleteAll:(id)sender {
     NSAlert *alert = [NSAlert new];
     alert.messageText = @"把所有记录移到废纸篓？";
-    alert.informativeText = @"移过去之后会从头开始记录。";
+    alert.informativeText = _engine ? @"移过去之后会从头开始记录。" : @"记录现在是暂停的，移走后不会再写新的。";
     [alert addButtonWithTitle:@"移到废纸篓"];
     [alert addButtonWithTitle:@"取消"];
     [self front];
@@ -152,6 +156,8 @@ static NSString *const pausedKey = @"Paused", *const saltKey = @"Salt";
     if ([NSFileManager.defaultManager fileExistsAtPath:_store.folder] && ![NSFileManager.defaultManager trashItemAtURL:folder resultingItemURL:nil error:&error])
         [self say:@"没能移动记录" detail:error.localizedDescription ?: @""];
     _store = [[RecordStore alloc] initWithFolder:_store.folder];
+    // 下次换一个新的随机数，新旧记录里的代号就对不上了
+    [NSUserDefaults.standardUserDefaults removeObjectForKey:saltKey];
     if (running) [self begin];
     [self showState];
 }

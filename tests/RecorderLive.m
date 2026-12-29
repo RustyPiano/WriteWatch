@@ -1,4 +1,4 @@
-// 在真实的 macOS 上跑引擎，制造已知的写入，再核对记录。会写约 700 MB 临时文件，跑完删除。
+// 在真实的 macOS 上跑引擎，制造已知的写入，再核对记录。会写约 800 MB 临时文件，跑完删除。
 #import "../Recorder/Recorder.h"
 #import "../Monitor.h"
 #import <AppKit/AppKit.h>
@@ -60,7 +60,7 @@ int main(int argc, const char *argv[]) {
             for (int i=0;i<atoi(argv[3]);i++) {
                 writeFile(temp,40,NO);
                 rename(temp.fileSystemRepresentation,argv[2]);
-                sleep(4);
+                sleep(7);                  // 比采样间隔长，每一次替换都看得到
             }
             return 0;
         }
@@ -78,6 +78,7 @@ int main(int argc, const char *argv[]) {
         Engine *engine = [[Engine alloc] initWithStore:store salt:1 watching:@[home,@"/private/tmp"]];
         [engine start];
         printf("监听文件改动：%s\n",engine.filesWatched ? "是" : "否");
+        printf("距上次操作：%.0f 秒（系统另一处读数 %.0f 秒）\n",idleSeconds(),CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateCombinedSessionState,kCGAnyInputEventType));
         double busy = cpu();
         sleep(12);
         printf("空闲时 CPU：%.2f%%\n",(cpu()-busy)/12*100);
@@ -112,7 +113,8 @@ int main(int argc, const char *argv[]) {
         near("一秒多就退出的程序，写入",sum(rows,tool(@"writer-short"),@"w"),90*MB,120*MB);
         near("写完马上退出的程序，写入（可能漏）",sum(rows,tool(@"writer-instant"),@"w"),0,200*MB);
         near("替换保存，写入",sum(rows,tool(@"writer-replace"),@"w"),225*MB,280*MB);
-        near("替换保存，换掉旧内容",sum(rows,tool(@"writer-replace"),@"old"),160*MB,260*MB);
+        // 第一次替换时还没见过旧文件，只能算五次
+        near("替换保存，换掉旧内容",sum(rows,tool(@"writer-replace"),@"old"),195*MB,205*MB);
         near("替换保存，净增",sum(rows,tool(@"writer-replace"),@"grow"),-5*MB,45*MB);
         near("损坏的行",bad*MB,0,0);
         for (NSString *path in @[work,records,tools]) [files removeItemAtPath:path error:nil];

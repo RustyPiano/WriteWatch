@@ -2,6 +2,8 @@
 #import "../Monitor.h"
 #import <AppKit/AppKit.h>
 #import <CoreServices/CoreServices.h>
+#import <IOKit/IOKitLib.h>
+#import <IOKit/hidsystem/IOHIDParameter.h>
 #import <libproc.h>
 #import <mach/mach.h>
 #import <mach/mach_time.h>
@@ -24,7 +26,7 @@ static int64_t realSize(int64_t size, int64_t blocks) {
 static BOOL readFile(NSString *path, FileFact *fact) {
     struct stat info;
     if (lstat(path.fileSystemRepresentation,&info) || !S_ISREG(info.st_mode)) return NO;
-    *fact = (FileFact){info.st_ino,realSize(info.st_size,info.st_blocks),
+    *fact = (FileFact){(uint32_t)info.st_dev,info.st_ino,realSize(info.st_size,info.st_blocks),
         info.st_mtimespec.tv_sec+info.st_mtimespec.tv_nsec/1e9,info.st_birthtimespec.tv_sec+info.st_birthtimespec.tv_nsec/1e9};
     return YES;
 }
@@ -35,6 +37,15 @@ static uint64_t swapWritten(void) {
     if (!host) host = mach_host_self();
     if (host_statistics64(host,HOST_VM_INFO64,(host_info64_t)&stats,&count)) return 0;
     return stats.swapouts*vm_kernel_page_size;
+}
+
+// 距上次操作键盘或鼠标多久。只读系统的计时，不涉及输入内容，也不需要授权。
+double idleSeconds(void) {
+    io_registry_entry_t input = IOServiceGetMatchingService(kIOMainPortDefault,IOServiceMatching("IOHIDSystem"));
+    if (!input) return INFINITY;
+    NSNumber *idle = CFBridgingRelease(IORegistryEntryCreateCFProperty(input,CFSTR(kIOHIDIdleTimeKey),NULL,0));
+    IOObjectRelease(input);
+    return [idle isKindOfClass:NSNumber.class] ? idle.unsignedLongLongValue/1e9 : INFINITY;
 }
 
 @interface Engine ()
@@ -78,6 +89,10 @@ static void eventsArrived(ConstFSEventStreamRef stream, void *info, size_t count
     NSMutableDictionary<NSString *, NSString *> *_folderOwner;
     NSMutableDictionary<NSString *, NSString *> *_appByWord;         // 应用标识或名字 → 来源
     NSMutableArray<NSDictionary *> *_recent;                         // 最近几次采样的写入
+    NSMutableArray<NSMutableDictionary *> *_spent;                   // 其中已经对上文件的部分
+    NSMutableDictionary<NSString *, NSNumber *> *_able;              // 各来源还没对上文件的写入
+    double _unspent;
+    NSMutableDictionary<NSString *, NSNumber *> *_arrived;           // 改动通知到达的时间
     NSArray<NSDictionary *> *_ready;                                 // 已满一分钟、还没落盘
 }
 - (instancetype)initWithStore:(RecordStore *)store salt:(uint64_t)salt watching:(NSArray<NSString *> *)folders {
@@ -110,6 +125,9 @@ static void eventsArrived(ConstFSEventStreamRef stream, void *info, size_t count
         self->_folderOwner = [NSMutableDictionary dictionary];
         self->_appByWord = [NSMutableDictionary dictionary];
         self->_recent = [NSMutableArray array];
+        self->_spent = [NSMutableArray array];
+        self->_able = [NSMutableDictionary dictionary];
+        self->_arrived = [NSMutableDictionary dictionary];
         self->_disks = nil;
         self->_raw = 0;
         self->_saved = seconds(CLOCK_MONOTONIC_RAW);
@@ -174,6 +192,9 @@ static void eventsArrived(ConstFSEventStreamRef stream, void *info, size_t count
     NSString *name = displayName(source);
     if ([source hasSuffix:@".app"]) {
         _appByWord[source.lastPathComponent.stringByDeletingPathExtension.lowercaseString] = name;
+        // 放在“下载”、“文稿”或移动硬盘里的 App 不去读，否则系统会弹授权询问
+        NSString *place = placeForPath(source,_home);
+        if (![place isEqual:@"system"] && !placeIsSafeToRead(place)) return name;
         NSString *identifier = [NSBundle bundleWithPath:source].bundleIdentifier.lowercaseString;
         if (identifier) _appByWord[identifier] = name;
     }
@@ -240,15 +261,17 @@ static void eventsArrived(ConstFSEventStreamRef stream, void *info, size_t count
 }
 - (void)changed:(NSArray<NSString *> *)paths flags:(const FSEventStreamEventFlags *)flags {
     NSUInteger i = 0;
-    for (NSString *raw in paths) {
+    double raw = seconds(CLOCK_MONOTONIC_RAW);
+    for (NSString *reported in paths) {
         FSEventStreamEventFlags flag = flags[i++];
         if (flag & (kFSEventStreamEventFlagMustScanSubDirs|kFSEventStreamEventFlagUserDropped|kFSEventStreamEventFlagKernelDropped)) { _dropped++; continue; }
         if (!(flag & kFSEventStreamEventFlagItemIsFile)) continue;
         if (!(flag & (kFSEventStreamEventFlagItemCreated|kFSEventStreamEventFlagItemRemoved|kFSEventStreamEventFlagItemRenamed|kFSEventStreamEventFlagItemModified))) continue;
-        NSString *path = cleanPath(raw);
+        NSString *path = cleanPath(reported);
         if (!_paths[path] && _paths.count>=waitingPaths) { _dropped++; continue; }
         BOOL renamed = (flag & kFSEventStreamEventFlagItemRenamed)!=0;
         _paths[path] = @(renamed || _paths[path].boolValue);
+        _arrived[path] = @(raw);
     }
 }
 - (void)scanFilesOf:(int)pid source:(NSString *)source into:(NSMutableArray<FileEffect *> *)effects time:(double)time {
@@ -272,11 +295,12 @@ static void eventsArrived(ConstFSEventStreamRef stream, void *info, size_t count
         path = cleanPath(path);
         if ([seen containsObject:path]) continue;
         [seen addObject:path];
-        FileFact fact = {file->vst_ino,realSize(file->vst_size,file->vst_blocks),
+        FileFact fact = {file->vst_dev,file->vst_ino,realSize(file->vst_size,file->vst_blocks),
             file->vst_mtime+file->vst_mtimensec/1e9,file->vst_birthtime+file->vst_birthtimensec/1e9};
         FileEffect *effect = [_files open:path fact:fact time:time];
         [self own:folderForPath(path,_home) by:source];
         [_paths removeObjectForKey:path];
+        [_arrived removeObjectForKey:path];
         if (!effect) continue;
         effect.source = source;
         effect.how = 'o';
@@ -287,26 +311,41 @@ static void eventsArrived(ConstFSEventStreamRef stream, void *info, size_t count
     if (_folderOwner.count>5000) [_folderOwner removeAllObjects];
     _folderOwner[folder] = source;
 }
-- (void)giveOwner:(FileEffect *)effect path:(NSString *)path {
+// 这些写入已经知道去了哪个文件，不再拿去对别的文件。
+- (void)spend:(double)bytes of:(NSString *)source {
+    double left = _able[source].doubleValue, used = MIN(bytes,left);
+    if (used<=0) return;
+    _able[source] = @(left-used);
+    _unspent -= used;
+    NSMutableDictionary *spent = _spent.lastObject;
+    spent[source] = @([spent[source] doubleValue]+used);
+}
+- (void)startMatching:(NSDictionary<NSString *, NSNumber *> *)writes {
+    [_recent addObject:[writes copy]];
+    [_spent addObject:[NSMutableDictionary dictionary]];
+    if (_recent.count>3) { [_recent removeObjectAtIndex:0]; [_spent removeObjectAtIndex:0]; }
+    [_able removeAllObjects];
+    _unspent = 0;
+    for (NSDictionary<NSString *, NSNumber *> *some in _recent) for (NSString *name in some) _able[name] = @(_able[name].doubleValue+some[name].doubleValue);
+    for (NSDictionary<NSString *, NSNumber *> *some in _spent) for (NSString *name in some) _able[name] = @(MAX(0,_able[name].doubleValue-some[name].doubleValue));
+    for (NSNumber *left in _able.allValues) _unspent += left.doubleValue;
+}
+- (void)giveOwner:(FileEffect *)effect path:(NSString *)path late:(BOOL)late {
     NSString *folder = folderForPath(path,_home), *owner = nil;
     // 目录名就是应用标识或名字时最可靠
     if ([folder hasPrefix:[_home stringByAppendingString:@"/Library/"]]) owner = _appByWord[folder.lastPathComponent.lowercaseString];
     effect.how = 'n';
-    if (!owner) {
-        NSMutableDictionary<NSString *, NSNumber *> *sums = [NSMutableDictionary dictionary];
-        double total = 0, bytes = MAX(0,effect.growth)+effect.replaced;
-        for (NSDictionary<NSString *, NSNumber *> *writes in _recent) for (NSString *name in writes) {
-            sums[name] = @(sums[name].doubleValue+writes[name].doubleValue);
-            total += writes[name].doubleValue;
-        }
+    // 排队太久的改动，当时谁在写已经查不到了
+    if (!owner && !late) {
+        double bytes = effect.written;
         // 写量不够的来源不可能写出这个文件。先看同目录的老主顾，再看是否只剩一个候选。
         NSString *regular = _folderOwner[folder];
-        if (sums[regular ?: @""].doubleValue>=MAX(1,bytes*0.9)) { owner = regular; effect.how = 'd'; }
+        if (_able[regular ?: @""].doubleValue>=MAX(1,bytes*0.9)) { owner = regular; effect.how = 'd'; }
         else if (bytes>0) {
             NSUInteger able = 0;
-            for (NSString *name in sums) {
-                double wrote = sums[name].doubleValue;
-                if (wrote<bytes*0.9 || (bytes<MB && wrote<total*0.8)) continue;
+            for (NSString *name in _able) {
+                double wrote = _able[name].doubleValue;
+                if (wrote<bytes*0.9 || (bytes<MB && wrote<_unspent*0.8)) continue;
                 owner = name;
                 able++;
             }
@@ -314,7 +353,7 @@ static void eventsArrived(ConstFSEventStreamRef stream, void *info, size_t count
             effect.how = 's';
         }
     }
-    if (owner) effect.source = owner;
+    if (owner) { effect.source = owner; [self spend:effect.written of:owner]; }
     else effect.how = '?';
 }
 
@@ -385,8 +424,8 @@ static void eventsArrived(ConstFSEventStreamRef stream, void *info, size_t count
     _lastVia = [NSMutableDictionary dictionary];
     _effects = [NSMutableArray array];
 
-    [_recent addObject:[writes copy]];
-    if (_recent.count>3) [_recent removeObjectAtIndex:0];
+    [self startMatching:writes];
+    for (FileEffect *effect in effects) [self spend:effect.written of:effect.source];
 
     NSDictionary *batch = _paths;
     if (_paths.count>probesPerTick) {
@@ -394,9 +433,11 @@ static void eventsArrived(ConstFSEventStreamRef stream, void *info, size_t count
         batch = [NSDictionary dictionaryWithObjects:[_paths objectsForKeys:some notFoundMarker:@NO] forKeys:some];
         [_paths removeObjectsForKeys:some];
     } else _paths = [NSMutableDictionary dictionary];
+    NSDictionary<NSString *, NSNumber *> *arrived = [_arrived copy];
+    [_arrived removeObjectsForKeys:batch.allKeys];
     NSArray<FileEffect *> *changed = [_files changed:batch time:tick.wall];
     NSArray<NSString *> *paths = _files.lastPaths;
-    for (NSUInteger i=0;i<changed.count;i++) [self giveOwner:changed[i] path:paths[i]];
+    for (NSUInteger i=0;i<changed.count;i++) [self giveOwner:changed[i] path:paths[i] late:raw-arrived[paths[i]].doubleValue>interval+2];
     [effects addObjectsFromArray:changed];
 
     DiskCounters disks = diskTotals();
@@ -427,7 +468,7 @@ static void eventsArrived(ConstFSEventStreamRef stream, void *info, size_t count
     tick.skipped = _dropped;
     _dropped = 0;
     tick.front = self.front;
-    tick.active = CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateCombinedSessionState,kCGAnyInputEventType)<120;
+    tick.active = idleSeconds()<120;
 
     NSArray *rows = [_minutes add:tick];
     if (rows.count) [self keep:rows now:raw];

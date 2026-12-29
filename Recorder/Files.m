@@ -16,7 +16,9 @@ NSString *placeForPath(NSString *path, NSString *home) {
         if ([next isEqual:@"Containers"] || [next isEqual:@"Group Containers"]) return @"container";
         if ([next isEqual:@"Caches"] || [next isEqual:@"HTTPStorages"]) return @"cache";
         if ([next isEqual:@"Logs"]) return @"logs";
-        if ([next isEqual:@"Application Support"]) return @"support";
+        // 通讯录、通话记录、手机备份等也受隐私保护，不当普通数据目录
+        NSSet *guarded = [NSSet setWithArray:@[@"AddressBook",@"CallHistoryDB",@"CallHistoryTransactions",@"com.apple.TCC",@"MobileSync",@"Knowledge",@"FileProvider"]];
+        if ([next isEqual:@"Application Support"]) return parts.count>3 && [guarded containsObject:parts[3]] ? @"library" : @"support";
         if ([next isEqual:@"Developer"]) return @"build";
         return @"library";
     }
@@ -30,6 +32,7 @@ NSString *placeForPath(NSString *path, NSString *home) {
     });
     for (NSUInteger i=1;i+1<parts.count;i++) if ([build containsObject:parts[i]]) return own[top] ? @"ownbuild" : @"build";
     if (own[top]) return own[top];
+    if ([top isEqual:@".Trash"]) return @"trash";
     if ([top hasPrefix:@"."]) return @"hidden";
     return @"home";
 }
@@ -91,11 +94,14 @@ NSString *folderForPath(NSString *path, NSString *home) {
     for (const char *c = path.UTF8String; c && *c; c++) h = (h^(uint8_t)*c)*1099511628211ULL;
     return [NSString stringWithFormat:@"%08x",(uint32_t)(h^(h>>32))];
 }
+// 不同的盘会有相同的文件编号，要连盘一起认。
+static BOOL same(FileFact a, FileFact b) { return a.inode==b.inode && a.device==b.device; }
+static NSNumber *identity(FileFact fact) { return @(fact.inode^(uint64_t)fact.device*0x9E3779B97F4A7C15ULL); }
 - (void)forget:(NSString *)path {
     FileState *state = _known[path];
     if (!state) return;
-    NSNumber *inode = @(state->fact.inode);
-    if ([_byInode[inode] isEqual:path]) [_byInode removeObjectForKey:inode];
+    NSNumber *key = identity(state->fact);
+    if ([_byInode[key] isEqual:path]) [_byInode removeObjectForKey:key];
     [_known removeObjectForKey:path];
 }
 - (void)remember:(NSString *)path fact:(FileFact)fact {
@@ -103,7 +109,7 @@ NSString *folderForPath(NSString *path, NSString *home) {
     FileState *state = [FileState new];
     state->fact = fact;
     _known[path] = state;
-    _byInode[@(fact.inode)] = path;
+    _byInode[identity(fact)] = path;
 }
 - (FileEffect *)effect:(NSString *)path {
     FileEffect *effect = [FileEffect new];
@@ -119,10 +125,10 @@ NSString *folderForPath(NSString *path, NSString *home) {
     [_byInode removeAllObjects];
     _since = time;
 }
-- (BOOL)stillAt:(NSString *)path inode:(ino_t)inode {
+- (BOOL)stillAt:(NSString *)path fact:(FileFact)now {
     FileFact fact;
     // 受隐私保护的位置不去读，只能当作已经移走。
-    return placeIsSafeToRead(placeForPath(path,_home)) && _probe(path,&fact) && fact.inode==inode;
+    return placeIsSafeToRead(placeForPath(path,_home)) && _probe(path,&fact) && same(fact,now);
 }
 - (FileEffect *)apply:(FileFact)now to:(NSString *)path renamed:(BOOL)renamed {
     FileEffect *effect = [self effect:path];
@@ -130,28 +136,32 @@ NSString *folderForPath(NSString *path, NSString *home) {
     FileState *state = _known[path];
     if (state) {
         FileFact old = state->fact;
-        if (old.inode==now.inode) {
+        if (same(old,now)) {
             if (old.modified==now.modified && old.size==now.size) return nil;
             effect.growth = now.size-old.size;
-            effect.again = effect.growth<=now.size/20;
+            effect.written = MAX(0,effect.growth);
+            effect.again = effect.growth<=0;
             [self remember:path fact:now];
             return effect;
         }
         // 保存时常见的做法：另写一个新文件，再换掉旧的。
         effect.growth = now.size-old.size;
         effect.replaced = MIN(now.size,old.size);
-        effect.again = effect.growth<=now.size/20;
+        effect.written = now.size;
+        effect.again = effect.replaced>=now.size/2;
     }
-    NSString *from = _byInode[@(now.inode)];
+    NSString *from = _byInode[identity(now)];
     if (from && ![from isEqual:path]) {
         FileState *moved = _known[from];
-        if (moved && ![self stillAt:from inode:now.inode]) {
+        if (moved && ![self stillAt:from fact:now]) {
             // 临时文件改名而来。它的内容在写入时已经算过，这里只减去被换掉的旧文件。
             effect.growth -= moved->fact.size;
+            // 从临时目录挪进来的，算作写到了这里
+            effect.written = [placeForPath(from,_home) isEqual:effect.place] ? MAX(0,now.size-moved->fact.size) : now.size;
             [self forget:from];
             if (!state) effect.unsure = now.size;
         } else if (moved) {
-            effect.growth = effect.replaced = 0;      // 同一个文件的另一个名字
+            effect.growth = effect.replaced = effect.written = 0;      // 同一个文件的另一个名字
             effect.again = NO;
             [self remember:path fact:now];
             return effect;
@@ -163,7 +173,7 @@ NSString *folderForPath(NSString *path, NSString *home) {
             [self remember:path fact:now];
             return effect;                            // 早就有的文件，先取基线
         }
-        effect.growth = now.size;
+        effect.growth = effect.written = now.size;
         if (renamed) effect.unsure = now.size;
     }
     [self remember:path fact:now];

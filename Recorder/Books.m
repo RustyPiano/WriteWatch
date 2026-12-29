@@ -57,7 +57,7 @@ static void bump(NSMutableDictionary *into, id key, double amount) {
     NSMutableDictionary<NSString *, NSMutableDictionary *> *_apps;
     NSMutableDictionary<NSString *, NSMutableDictionary *> *_loops;
     NSMutableDictionary *_front, *_loose;
-    double _settling;
+    double _clock, _settling;               // 不受改系统时间影响的计时；到这一刻为止算刚唤醒
 }
 - (void)begin:(double)minute {
     _row = [@{@"t":@(minute)} mutableCopy];
@@ -72,7 +72,7 @@ static void bump(NSMutableDictionary *into, id key, double amount) {
 }
 static void place(NSMutableDictionary *into, FileEffect *effect) {
     NSMutableArray *entry = into[effect.place] ?: (into[effect.place] = [@[@0,@0] mutableCopy]);
-    entry[0] = @([entry[0] longLongValue]+MAX(0,effect.growth)+effect.replaced);
+    entry[0] = @([entry[0] longLongValue]+effect.written);
     entry[1] = @([entry[1] intValue]+1);
 }
 - (NSArray<NSDictionary *> *)add:(Tick *)tick {
@@ -82,8 +82,9 @@ static void place(NSMutableDictionary *into, FileEffect *effect) {
     if (!_row) [self begin:minute];
     // 休眠或采样中断期间的写入说不清是哪一刻发生的，单独记，不参与短时判断。
     BOOL interrupted = tick.elapsed>30 || tick.elapsed-tick.awake>1;
-    if (interrupted) _settling = tick.wall+90;
-    if (tick.wall<_settling) _row[@"wake"] = @1;
+    _clock += tick.elapsed;
+    if (interrupted) _settling = _clock+90;
+    if (_clock<_settling) _row[@"wake"] = @1;
     if (!tick.first) bump(_row,interrupted ? @"gap" : @"s",tick.elapsed);
     if (tick.disk) bump(_row,@"disk",tick.disk.doubleValue);
     if (tick.swapOut) bump(_row,@"swap",tick.swapOut.doubleValue);
@@ -146,6 +147,9 @@ static void place(NSMutableDictionary *into, FileEffect *effect) {
 #include <fcntl.h>
 #include <sys/stat.h>
 
+@interface RecordStore ()
+@property NSString *problem;
+@end
 @implementation RecordStore {
     NSMutableArray<NSDictionary *> *_waiting;
 }
@@ -216,7 +220,7 @@ static BOOL appendData(NSString *path, NSData *data, NSString **problem) {
             if (!appendData(path,data,&problem)) break;
             [_waiting removeObjectsInRange:NSMakeRange(0,n)];
         }
-        _problem = problem;
+        self.problem = problem;
         // 磁盘写不进去时先留在内存，最多一天，免得越积越多。
         if (_waiting.count>1440) [_waiting removeObjectsInRange:NSMakeRange(0,_waiting.count-1440)];
         if (created) [self prune];

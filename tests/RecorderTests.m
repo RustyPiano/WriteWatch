@@ -34,7 +34,7 @@ static FileLedger *ledger(double time) {
         check(placeIsSafeToRead(placeForPath(path,NSHomeDirectory())));    // 绝不去读受隐私保护的位置
         NSArray *f = disk[path];
         if (!f) return NO;
-        *fact = (FileFact){[f[0] unsignedLongLongValue],[f[1] longLongValue],[f[2] doubleValue],[f[3] doubleValue]};
+        *fact = (FileFact){f.count>4 ? [f[4] unsignedIntValue] : 1,[f[0] unsignedLongLongValue],[f[1] longLongValue],[f[2] doubleValue],[f[3] doubleValue]};
         return YES;
     }];
 }
@@ -52,26 +52,28 @@ static void testFiles(void) {
     FileEffect *e = one(l,@{file:@NO});
     check(e.growth==0 && !e.unsure && !e.again);
     disk[file] = @[@1,@80,@1001,@500];
-    check(one(l,@{file:@NO}).growth==30);
+    e = one(l,@{file:@NO});
+    check(e.growth==30 && e.written==30 && !e.again);                      // 接着往后写，不是改写
     check(!one(l,@{file:@NO}));                                            // 没变就没有效果
     disk[file] = @[@1,@80,@1002,@500];
     e = one(l,@{file:@NO});
-    check(e.growth==0 && e.again && e.size==80);                           // 原地改写
+    check(e.growth==0 && e.again && e.size==80 && !e.written);                           // 原地改写
     // 新文件替换：先写临时文件，再改名盖上去
     disk[temp] = @[@2,@80,@1003,@1003];
-    check(one(l,@{temp:@NO}).growth==80);
+    e = one(l,@{temp:@NO});
+    check(e.growth==80 && e.written==80);
     [disk removeObjectForKey:temp];
     disk[file] = @[@2,@80,@1003,@1003];
     NSArray *both = [l changed:@{temp:@YES,file:@YES} time:0];
     check(both.count==1);
     e = both.firstObject;
-    check(e.growth==-80 && e.replaced==80 && !e.unsure && e.again);        // 合计净增 0
+    check(e.growth==-80 && e.replaced==80 && !e.unsure && e.again && !e.written);        // 合计净增 0
     // 一次通知里就换完了，看不到临时文件
     disk[file] = @[@3,@90,@1004,@1004];
     both = [l changed:@{temp:@YES,file:@YES} time:0];
     check(both.count==1);
     e = both.firstObject;
-    check(e.growth==10 && e.replaced==80 && !e.unsure);
+    check(e.growth==10 && e.replaced==80 && !e.unsure && e.written==90);
     [disk removeObjectForKey:file];
     check(one(l,@{file:@NO}).growth==-90);
 
@@ -91,16 +93,30 @@ static void testFiles(void) {
     NSString *link = [base stringByAppendingString:@"copy.json"];
     disk[link] = disk[file];
     check(one(l,@{link:@NO}).growth==0);
+    // 别的盘上编号碰巧相同的文件，是另一个文件
+    NSString *other = [base stringByAppendingString:@"other.json"];
+    disk[other] = @[@6,@33,@1006,@1006,@2];
+    e = one(l,@{other:@NO});
+    check(e.growth==33 && e.written==33);
+    // 从临时目录挪过来，算作写到了这里
+    l = ledger(1000);
+    NSString *staged = @"/private/tmp/staged";
+    disk[staged] = @[@8,@60,@1001,@1001];
+    check(one(l,@{staged:@NO}).growth==60);
+    [disk removeObjectForKey:staged];
+    disk[file] = @[@8,@60,@1001,@1001];
+    e = one(l,@{staged:@YES,file:@YES});
+    check(e.growth==0 && e.written==60);
 
     // 受保护的位置：只记有改动，不读取；从打开的文件得到大小
     NSString *own = [NSHomeDirectory() stringByAppendingString:@"/Downloads/a.zip.part"];
     NSString *final = [NSHomeDirectory() stringByAppendingString:@"/Downloads/a.zip"];
     e = one(l,@{own:@NO});
     check(e.growth==0 && [e.place isEqual:@"downloads"]);
-    check([l open:own fact:(FileFact){9,500,1005,1004} time:0].growth==500);
-    check([l open:own fact:(FileFact){9,900,1006,1004} time:0].growth==400);
-    check(![l open:own fact:(FileFact){9,900,1006,1004} time:0]);
-    e = [l open:final fact:(FileFact){9,900,1006,1004} time:0];
+    check([l open:own fact:(FileFact){1,9,500,1005,1004} time:0].growth==500);
+    check([l open:own fact:(FileFact){1,9,900,1006,1004} time:0].growth==400);
+    check(![l open:own fact:(FileFact){1,9,900,1006,1004} time:0]);
+    e = [l open:final fact:(FileFact){1,9,900,1006,1004} time:0];
     check(e.growth==0);                                                    // 改名后不重复算
 
     // 容量到顶后重新取基线，旧文件不会被当成新的
@@ -123,10 +139,11 @@ static void testPlaces(void) {
         @"/Users/me/Library/Mobile Documents/com~apple~CloudDocs/a":@"cloud",@"/Users/me/Projects/a/node_modules/b/c.js":@"build",@"/Users/me/Projects/a/main.m":@"home",
         @"/Users/me/Documents/app/build/x.o":@"ownbuild",@"/Users/me/.npm/x/y":@"hidden",@"/private/var/folders/a/b/T/c":@"temp",@"/private/tmp/x":@"temp",
         @"/Volumes/Disk/a":@"external",@"/Users/meow/Downloads/a":@"system",@"/Library/Logs/a":@"logs",@"/private/var/vm/swapfile0":@"swap",@"/Users/me/build":@"home",
-        @"/Users/me/Library/Developer/Xcode/DerivedData/a":@"build",@"/Users/me/Library/Preferences/a.plist":@"library"};
+        @"/Users/me/Library/Developer/Xcode/DerivedData/a":@"build",@"/Users/me/Library/Preferences/a.plist":@"library",
+        @"/Users/me/Library/Application Support/AddressBook/a":@"library",@"/Users/me/Library/Application Support/Notes/a":@"support",@"/Users/me/.Trash/a":@"trash"};
     for (NSString *path in cases) if (![placeForPath(path,h) isEqual:cases[path]]) { fprintf(stderr,"%s -> %s\n",path.UTF8String,placeForPath(path,h).UTF8String); exit(1); }
     checks += (int)cases.count;
-    for (NSString *place in @[@"downloads",@"documents",@"desktop",@"cloud",@"container",@"pictures",@"music",@"movies",@"external",@"ownbuild",@"library"]) check(!placeIsSafeToRead(place));
+    for (NSString *place in @[@"downloads",@"documents",@"desktop",@"cloud",@"container",@"pictures",@"music",@"movies",@"external",@"ownbuild",@"library",@"trash"]) check(!placeIsSafeToRead(place));
     check(!placeIsOwn(@"build") && !placeIsOwn(@"ownbuild") && !placeIsOwn(@"cache") && placeIsOwn(@"home"));
     check([folderForPath(@"/Users/me/Library/Caches/com.a/b/c/d",h) isEqual:@"/Users/me/Library/Caches/com.a"]);
     check([folderForPath(@"/private/tmp/a/b",h) isEqual:@"/private/tmp/a"]);
@@ -149,7 +166,7 @@ static void testMinutes(void) {
         t = tick(600+i*5,@{@"A":@(MB),@"small":@100});
         t.front = @"A"; t.active = i%2; t.via = @{@"A":@"终端"};
         FileEffect *e = [FileEffect new];
-        e.place = @"cache"; e.source = @"A"; e.how = 'o'; e.growth = 1000; e.replaced = 10; e.mark = @"m"; e.size = 77; e.again = YES;
+        e.place = @"cache"; e.source = @"A"; e.how = 'o'; e.growth = 1000; e.replaced = 10; e.written = 1010; e.mark = @"m"; e.size = 77; e.again = YES;
         t.files = @[e];
         check(![book add:t].count);
     }
@@ -167,9 +184,10 @@ static void testMinutes(void) {
     row = [book flush][0];
     check([row[@"late"][@"A"] doubleValue]==900*MB && !row[@"apps"] && [row[@"gap"] intValue]==7200 && row[@"wake"]);
     check(![book flush].count);
-    [book add:tick(661+7200+89,@{})];
+    // 就算系统时间被往回拨，90 秒后也会恢复正常
+    for (int i=1;i<=17;i++) [book add:tick(600,@{})];
     check([book flush][0][@"wake"]);
-    [book add:tick(661+7200+120,@{})];
+    [book add:tick(600,@{})];
     check(![book flush][0][@"wake"]);
 }
 
@@ -246,6 +264,25 @@ static void testReport(void) {
     NSString *text = reportText(rows,2);
     check([text containsString:@"跳过 2 行"] && [text containsString:@"1 小时 2 GB\t8\t7\t7\t6\t4\n"] && [text containsString:@"应用 · 乙"]);
     check([reportText(@[],0) containsString:@"还没有足够的记录"]);
+    // 写完时你正在用，之后停下不写了：窗口滑过去也不能再问
+    [rows removeAllObjects];
+    for (int m=0;m<200;m++) [rows addObject:minuteRow(start+m*60,b,m==12 ? GB : 0,nil,m<12 ? @{b:@60} : nil)];
+    check(askCount(rows,60,0.5*GB,0)==1 && askCount(rows,60,0.5*GB,1)==0);
+    // 你离开后它还在接着写，要问
+    for (int m=200;m<400;m++) [rows addObject:minuteRow(start+m*60,b,50*MB,nil,m<215 ? @{b:@60} : nil)];
+    check(askCount(rows,60,0.5*GB,1)==1);
+    // 唤醒那几分钟的去向不参与判断
+    [rows removeAllObjects];
+    for (int m=0;m<100;m++) {
+        NSMutableDictionary *row = [minuteRow(start+m*60,b,m==5 ? 2*GB : m==20 ? GB : 0,@{@"to":@{m==5 ? @"movies" : @"cache":@[@(m==5 ? 2*GB : GB),@1]}},nil) mutableCopy];
+        if (m==5) row[@"wake"] = @1;
+        [rows addObject:row];
+    }
+    check(askCount(rows,60,0.5*GB,2)==1);
+    // 头一天只记了十分钟，不算一天
+    [rows removeAllObjects];
+    for (int m=1430;m<1440*4;m++) [rows addObject:minuteRow(start+m*60,a,m%1440==720 ? 3*GB : 0,nil,nil)];
+    check(askCount(rows,60,2*GB,4)==3);
     // 一直不停地写，只算一次
     [rows removeAllObjects];
     for (int m=0;m<1440;m++) [rows addObject:minuteRow(start+m*60,a,57*MB,nil,nil)];
