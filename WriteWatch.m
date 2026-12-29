@@ -73,8 +73,8 @@ static NSTextField *label(NSView *view, NSString *text, NSRect rect, NSFont *fon
     _total.stringValue = [@"本次累计  " stringByAppendingString:total];
     _swap.stringValue = [@"交换空间  " stringByAppendingString:sample.swap ? sizeText(sample.swap.doubleValue) : @"—"];
     NSArray *apps = rankedApps(monitor.five);
-    _heading.stringValue = [NSString stringWithFormat:@"近 5 分钟写入量 · 可读取 %lu 个进程",
-                             (unsigned long)sample.readableProcesses];
+    _heading.stringValue = monitor.settling ? @"近 5 分钟写入量 · 唤醒后暂缓常规提醒" :
+        [NSString stringWithFormat:@"近 5 分钟写入量 · 可读取 %lu 个进程",(unsigned long)sample.readableProcesses];
     for (int i=0; i<maxRows; i++) {
         BOOL occupied = (NSUInteger)i<apps.count;
         _icons[i].hidden = !occupied;
@@ -121,6 +121,8 @@ static NSTextField *label(NSView *view, NSString *text, NSRect rect, NSFont *fon
     for (Alert *alert in _alerts) {
         NSString *line = [NSString stringWithFormat:@"%@　%@",displayName(alert.source),alert.detail];
         if (alert.hint.length) line = [line stringByAppendingFormat:@"\n%@",alert.hint];
+        if ([alert.source isEqual:diskKey])
+            line = [line stringByAppendingString:@"\n整盘单独统计。进程计数可能包含外置盘，部分内核写入不可见。"];
         [lines addObject:line];
     }
     return [lines componentsJoinedByString:@"\n\n"];
@@ -239,12 +241,14 @@ static NSTextField *label(NSView *view, NSString *text, NSRect rect, NSFont *fon
 - (void)notifyEntry:(Entry *)entry {
     Alert *first = entry.alerts.firstObject;
     if (first.muted || _monitor.mutedUntil>currentTime()) return;
-    NSString *title = [first.source isEqual:swapKey] ? @"交换空间增长较快" :
-        [displayName(first.source) stringByAppendingString:@" 写入较多"];
+    NSString *title;
+    if ([first.source isEqual:swapKey]) title = @"系统 · 交换空间增长较快";
+    else if ([first.source isEqual:diskKey]) title = @"内置 SSD 整盘写入较多";
+    else title = [displayName(first.source) stringByAppendingString:@" 写入较多"];
     NSMutableArray *lines = [NSMutableArray arrayWithObject:first.detail];
     for (Alert *alert in entry.alerts) {
         if (alert!=first) [lines addObject:[NSString stringWithFormat:@"%@ %@",displayName(alert.source),alert.detail]];
-        if ([alert.source isEqual:diskKey] && alert==first && alert.hint) [lines addObject:alert.hint];
+        if ([alert.source isEqual:diskKey] && alert.hint) [lines addObject:alert.hint];
         if ([alert.source.lastPathComponent isEqual:@"Google Chrome.app"] && alert.hint)
             [lines insertObject:@"发现同期活跃的网页，点击查看详情。" atIndex:1];
     }
@@ -414,7 +418,8 @@ static NSTextField *label(NSView *view, NSString *text, NSRect rect, NSFont *fon
     [settings addItemWithTitle:@"发送测试通知" action:@selector(testNotice:) keyEquivalent:@""].target = self;
     NSMenu *rules = [NSMenu new];
     [self line:@"提醒条件" action:nil].submenu = rules;
-    for (NSString *rule in @[@"1 分钟内写入 ≥ 1 GB",
+    NSString *wakeRule = [NSString stringWithFormat:@"唤醒后 %d 秒内仅提醒 1 GB 突发和交换增长",wakeGraceSeconds];
+    for (NSString *rule in @[wakeRule, @"1 分钟内写入 ≥ 1 GB",
                               @"1 分钟累计 ≥ 120 MB，其中至少 4 段活跃",
                               @"5 分钟累计 ≥ 300 MB，其中至少 12 段活跃",
                               @"每段 10 秒，写入 ≥ 1 MB 算活跃",

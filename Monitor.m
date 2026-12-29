@@ -16,9 +16,45 @@ NSString *sizeText(double n) {
     return [NSString stringWithFormat:@"%.0f B",n];
 }
 
+typedef NS_ENUM(NSUInteger, SourceKind) { Application, SystemProcess, OtherProcess };
+
+static SourceKind sourceKind(NSString *source) {
+    if ([source hasPrefix:@"/System/Library/"] || [source hasPrefix:@"/usr/libexec/"] ||
+        [source hasPrefix:@"/usr/sbin/"] || [source hasPrefix:@"/sbin/"] ||
+        [source hasPrefix:@"/usr/lib/"] || [source hasPrefix:@"/Library/Apple/System/Library/"])
+        return SystemProcess;
+    if ([source.pathExtension isEqual:@"app"]) return Application;
+    return OtherProcess;
+}
+
 NSString *displayName(NSString *source) {
+    if ([source isEqual:diskKey]) return @"整盘 · 内置 SSD";
+    if ([source isEqual:swapKey]) return @"系统 · 交换空间";
     NSString *name = source.lastPathComponent;
-    return [name.pathExtension isEqual:@"app"] ? name.stringByDeletingPathExtension : name;
+    if ([name.pathExtension isEqual:@"app"]) name = name.stringByDeletingPathExtension;
+    switch (sourceKind(source)) {
+        case Application: return [@"应用 · " stringByAppendingString:name];
+        case SystemProcess: return [@"系统进程 · " stringByAppendingString:name];
+        case OtherProcess: return [@"其他进程 · " stringByAppendingString:name];
+    }
+}
+
+static NSString *visibleWrites(WriteAmounts values) {
+    // 设备和进程的计数范围不同，不能将差额归给系统。
+    double apps = 0, system = 0, other = 0;
+    for (NSString *key in values) {
+        if ([key isEqual:diskKey]) continue;
+        double bytes = values[key].doubleValue;
+        switch (sourceKind(key)) {
+            case Application: apps += bytes; break;
+            case SystemProcess: system += bytes; break;
+            case OtherProcess: other += bytes; break;
+        }
+    }
+    if (!apps && !system && !other) return @"没有可归属的进程写入，来源未确定。";
+    NSString *line = [NSString stringWithFormat:@"可见应用 %@ · 可见系统进程 %@",
+                      apps ? sizeText(apps) : @"—", system ? sizeText(system) : @"—"];
+    return other ? [line stringByAppendingFormat:@" · 其他进程 %@",sizeText(other)] : line;
 }
 
 NSArray<NSString *> *rankedApps(WriteAmounts values) {
@@ -47,6 +83,7 @@ NSArray<NSString *> *rankedApps(WriteAmounts values) {
 @property double swapGrowth;
 @property Sample *latest;
 @property DiskCounters lastReadable;
+@property double regularAfter;
 @end
 
 @implementation Monitor
@@ -65,8 +102,21 @@ NSArray<NSString *> *rankedApps(WriteAmounts values) {
     if (time>0) [_quietRecords removeAllObjects];
 }
 
+- (BOOL)settling {
+    return _latest && _latest.time < _regularAfter;
+}
+
 - (NSArray<Alert *> *)record:(Sample *)sample afterWake:(BOOL)wake {
     double elapsed = sample.time-_latest.time;
+    // 后台唤醒可能早于桌面的唤醒通知。两个时钟的差值只在休眠时增长。
+    if (_latest.awakeTime>0 && sample.awakeTime>0 && elapsed-(sample.awakeTime-_latest.awakeTime)>1)
+        wake = YES;
+    if (wake) {
+        _regularAfter = sample.time + wakeGraceSeconds;
+    } else if (_latest.time<_regularAfter && sample.time>_regularAfter) {
+        // 跨过观察期边界的一个采样间隔无法拆分，常规判断从下一段开始。
+        _regularAfter = sample.time;
+    }
     BOOL reset = wake || !_latest || elapsed<=0 || elapsed>30;
     double written = 0;
     BOOL comparable = sample.disks.count && sample.disks.count==_latest.disks.count;
@@ -116,18 +166,21 @@ NSArray<NSString *> *rankedApps(WriteAmounts values) {
 - (NSUInteger)periodFor:(NSString *)source {
     double recent = [_minute[source] doubleValue], longer = [_five[source] doubleValue];
     if (recent>=GB) return 1;
-    if (recent<120*MB && longer<300*MB) return 0;
+    if (self.settling || (recent<120*MB && longer<300*MB)) return 0;
     double buckets[30] = {0};
     for (Sample *frame in _frames) {
+        if (frame.time<=_regularAfter) continue;
         int i = (int)((_latest.time-frame.time)/10);
         if (i>=0 && i<30) buckets[i] += frame.changes[source].doubleValue;
     }
     int active = 0;
+    double eligible = 0;
     for (int i=0;i<30;i++) {
+        eligible += buckets[i];
         if (buckets[i]>=MB) active++;
-        if (i==5 && active>=4 && recent>=120*MB) return 1;
+        if (i==5 && active>=4 && eligible>=120*MB) return 1;
     }
-    return active>=12 && longer>=300*MB ? 5 : 0;
+    return active>=12 && eligible>=300*MB ? 5 : 0;
 }
 
 - (NSArray<Alert *> *)newAlerts {
@@ -168,15 +221,7 @@ NSArray<NSString *> *rankedApps(WriteAmounts values) {
             alert.detail = [NSString stringWithFormat:@"近 %lu 分钟写入 %@",(unsigned long)period,
                             sizeText([values[key] doubleValue])];
         }
-        if ([key isEqual:diskKey]) {
-            NSString *top = rankedApps(values).firstObject;
-            if (top && [values[top] doubleValue]>=MB) {
-                alert.hint = [NSString stringWithFormat:@"同期可见进程中，%@ 写入最多，约 %@。",
-                              displayName(top),sizeText([values[top] doubleValue])];
-            } else {
-                alert.hint = @"暂时无法确定写入来源。";
-            }
-        }
+        if ([key isEqual:diskKey]) alert.hint = visibleWrites(values);
         [events addObject:alert];
         if (muted) [_quietRecords addObject:key];
         else _sent[key] = @(now+cooldown);

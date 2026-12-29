@@ -72,6 +72,7 @@ typedef struct { uint64_t start, bytes; } Counter;
 - (Sample *)sample {
     Sample *sample = [Sample new];
     sample.time = currentTime();
+    sample.awakeTime = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
     sample.disks = diskTotals();
     sample.swap = swapUsed();
     NSMutableDictionary *changes = [NSMutableDictionary dictionary];
